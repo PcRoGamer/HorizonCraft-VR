@@ -163,6 +163,23 @@ fn refuses_broken_indexes() {
 }
 
 #[test]
+fn native_mods_may_publish_as_hmod_or_hnmod() {
+    // The live registry publishes native mods as .hmod source bundles (the
+    // game reads native .hmods since #5865); older indexes used .hnmod.
+    // Either extension validates, any other does not.
+    let as_native = |file: &str| {
+        let mut index = sample();
+        index.projects[0].kind = Kind::NativeMod;
+        index.projects[0].versions[0].file.name = file.into();
+        index.check()
+    };
+    assert!(as_native("coords_hud-0.1.0.hmod").is_ok());
+    assert!(as_native("coords_hud-0.1.0.hnmod").is_ok());
+    let e = as_native("coords_hud-0.1.0.zip").unwrap_err();
+    assert!(e.contains("plain file name"), "{e}");
+}
+
+#[test]
 fn resource_packs_need_a_pack_mcmeta() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("horizon-index-rp-{}", std::process::id()));

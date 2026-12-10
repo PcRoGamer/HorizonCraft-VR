@@ -324,10 +324,16 @@ impl Index {
                     return Err(at("empty or repeated version".into()));
                 }
                 let f = &v.file;
-                let extension_ok = p
-                    .kind
-                    .extension()
-                    .is_none_or(|e| f.name.ends_with(&format!(".{e}")));
+                let extension_ok = match p.kind {
+                    // Native mods: .hnmod bundles, or native .hmod source
+                    // bundles (readable since #5865; what the live registry
+                    // publishes). Rejecting .hmod fails the whole index.
+                    Kind::NativeMod => f.name.ends_with(".hmod") || f.name.ends_with(".hnmod"),
+                    _ => p
+                        .kind
+                        .extension()
+                        .is_none_or(|e| f.name.ends_with(&format!(".{e}"))),
+                };
                 if !plain_name(&f.name) || !extension_ok {
                     return Err(at(format!(
                         "{:?} is not a plain file name for a {}",
