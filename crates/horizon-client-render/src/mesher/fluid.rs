@@ -3,8 +3,8 @@
 //! beside glass and leaves, back faces, cardinal shading and max(self, above)
 //! light.
 use super::{
-    Info, MeshTables, Padded, SectionMesh, TerrainVertex, fluid_face, lighting, pack_coords,
-    pack_rgb, pi,
+    Info, MeshTables, Padded, QuadLook, SectionMesh, TerrainVertex, fluid_face, lighting,
+    pack_coords, pack_rgb, pi,
 };
 use horizon_core::{
     geometry::{Axis, Direction, VoxelShape, trig},
@@ -208,13 +208,20 @@ pub(super) fn splits_north_east(nw: f32, ne: f32, sw: f32, se: f32) -> bool {
     along_nw < along_ne || along_nw == 0.0
 }
 /// Emits one fluid cell at section-relative `[x, y, z]`.
-/// `(nether, shader_pack_lighting, separate_ao, shader_pack)`: the Nether's face shading, only the
-/// up-face value when a shader pack lights the faces (`Mesher::shader_pack_lighting`), whether to
-/// keep pure alpha for separate AO, and whether a `shaders/` pack draws the terrain
-/// (`Mesher::shader_pack`: tops split as Iris splits them, [`splits_north_east`]).
+/// `(nether, shader_pack_lighting, separate_ao, shader_pack, looks)`: the Nether's face shading,
+/// only the up-face value when a shader pack lights the faces
+/// (`Mesher::shader_pack_lighting`), whether to keep pure alpha for separate AO, whether a
+/// `shaders/` pack draws the terrain (`Mesher::shader_pack`: tops split as Iris splits them,
+/// [`splits_north_east`]), and whether to write each quad's `QuadLook` (`Mesher::looks`).
 pub(super) fn tesselate(
     tables: &MeshTables,
-    (nether, shader_pack_lighting, separate_ao, shader_pack): (bool, bool, bool, bool),
+    (nether, shader_pack_lighting, separate_ao, shader_pack, looks_on): (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+    ),
     pad: &Padded,
     water_color: u32,
     out: &mut SectionMesh,
@@ -351,7 +358,8 @@ pub(super) fn tesselate(
                     color: u32,
                     light: u16,
                     back: bool,
-                    face: usize| {
+                    face: usize,
+                    look: QuadLook| {
         if tables.is_animated(layer) && !sprite_layers.contains(&layer) {
             sprite_layers.push(layer);
         }
@@ -364,6 +372,21 @@ pub(super) fn tesselate(
         target.extend([vertex(v[0]), vertex(v[1]), vertex(v[2]), vertex(v[3])]);
         if back {
             target.extend([vertex(v[0]), vertex(v[3]), vertex(v[2]), vertex(v[1])]);
+        }
+        if looks_on {
+            let emitted = if back { 2 } else { 1 };
+            let dst = if water {
+                &mut out.translucent_looks
+            } else {
+                &mut out.solid_looks
+            };
+            let prior = target.len() / 4 - emitted;
+            if dst.len() != prior {
+                dst.resize(prior, QuadLook::default());
+            }
+            for _ in 0..emitted {
+                dst.push(look);
+            }
         }
     };
     let (fx, fy, fz) = (x as f32, y as f32, z as f32);
@@ -421,6 +444,7 @@ pub(super) fn tesselate(
             light(0),
             backward,
             Direction::Up as usize,
+            QuadLook::new(tint, cardinal(D::Up), Direction::Up as u32, [1.0; 4]),
         );
     }
     if render_down {
@@ -437,6 +461,7 @@ pub(super) fn tesselate(
             light(-UP),
             false,
             Direction::Down as usize,
+            QuadLook::new(tint, cardinal(D::Down), Direction::Down as u32, [1.0; 4]),
         );
     }
     let side_light = light(0);
@@ -495,6 +520,17 @@ pub(super) fn tesselate(
             side_light,
             !is_overlay,
             d as usize,
+            QuadLook::new(
+                tint,
+                up_shade
+                    * if matches!(d, Direction::North | Direction::South) {
+                        cardinal(D::North)
+                    } else {
+                        cardinal(D::West)
+                    },
+                d as u32,
+                [1.0; 4],
+            ),
         );
     }
     out.sprite_layers.extend(sprite_layers);

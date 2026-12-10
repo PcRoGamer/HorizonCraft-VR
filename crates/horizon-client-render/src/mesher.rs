@@ -88,6 +88,64 @@ fn round_to_u16(v: f32) -> u16 {
     let whole = v as u32;
     (whole + u32::from(v - whole as f32 >= 0.5)) as u16
 }
+/// What a shader pack's terrain inputs need beside the vertex, whose colour holds vanilla's
+/// product of them: one per quad while the running pack takes them (`Mesher::looks`).
+///
+/// - word 0: the tint (0xBBGGRR, as the vertex colour holds it), bits 24..27 the face's shade
+///   (`SHADES`' index + 1; 0: no look), bits 27..30 the face (`Direction` order);
+/// - word 1: each corner's ambient occlusion before the shade (`floor(ao * 255)`), corner 0 low.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct QuadLook(pub [u32; 2]);
+/// The directional shades a face can have, by `QuadLook`'s code 1..5.
+/// (A fluid's side takes the top's shade times its own: 0.72 and 0.54 under Nether shading.)
+pub const SHADES: [f32; 7] = [0.5, 0.6, 0.8, 0.9, 1.0, 0.72, 0.54];
+impl QuadLook {
+    /// `tint` as 0xRRGGBB, `shade` one of `SHADES` (another reads as 1), `ao` each corner's
+    /// brightness 0..1.
+    pub(crate) fn new(tint: u32, shade: f32, face: u32, ao: [f32; 4]) -> Self {
+        let code = SHADES
+            .iter()
+            .position(|&s| (s - shade).abs() < 1e-4)
+            .map_or(5, |i| i as u32 + 1);
+        let rgb = (tint >> 16 & 255) | (tint & 0xFF00) | (tint & 255) << 16;
+        let ao = ao
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (lighting::gray(b).clamp(0, 255) as u32) << (8 * i))
+            .sum();
+        Self([rgb | code << 24 | (face & 7) << 27, ao])
+    }
+    /// This quad's look on a piece of it whose corners are at `(s, t)` of the quad (`bilinear`).
+    fn piece(self, at: [(f32, f32); 4]) -> Self {
+        let ao = |i: usize| (self.0[1] >> (8 * i) & 255) as f32;
+        let corners = at.map(|(s, t)| {
+            let w = bilinear_weights(s, t);
+            (0..4).map(|i| w[i] * ao(i)).sum::<f32>().round() as u32
+        });
+        let ao = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| a.min(255) << (8 * i));
+        Self([self.0[0], ao.sum()])
+    }
+    /// The same look with another tint (0xRRGGBB): an overlay's.
+    fn tinted(self, tint: u32) -> Self {
+        let rgb = (tint >> 16 & 255) | (tint & 0xFF00) | (tint & 255) << 16;
+        Self([self.0[0] & !0xFF_FFFF | rgb, self.0[1]])
+    }
+}
+
+/// Each corner's weight at `(s, t)` of a quad, on the triangle of its 0-2 diagonal the point is
+/// on, as the quad's triangles interpolate it.
+fn bilinear_weights(s: f32, t: f32) -> [f32; 4] {
+    if s >= t {
+        [1.0 - s, s - t, t, 0.0]
+    } else {
+        [1.0 - t, 0.0, s, t - s]
+    }
+}
+
 /// Fixed-point steps per unit of `TerrainVertex` UVs, which span `[0, 2)`.
 pub const UV_STEPS: f32 = 32768.0;
 /// A model quad's own UVs in `TerrainVertex` fixed point, the packing
@@ -346,7 +404,12 @@ pub struct SectionMesh {
     /// until `sort_solid`, which the meshing workers call; `solid` is in
     /// model order before.
     pub sides: Sides,
+    /// One look a quad (`QuadLook`) while the mesher writes them (`Mesher::looks`); empty
+    /// otherwise. In solid draw order, like `solid_tints` (which it supersedes for packs).
+    pub solid_looks: Vec<QuadLook>,
     pub translucent: Vec<TerrainVertex>,
+    /// One look a translucent quad, in emission order; empty unless `Mesher::looks`.
+    pub translucent_looks: Vec<QuadLook>,
     /// `solid` in the compact layout (`packed`), when the renderer reads it and it is
     /// smaller; empty otherwise. Made by `sort_solid`.
     pub packed: Vec<[u32; 6]>,
@@ -377,7 +440,9 @@ impl Default for SectionMesh {
         Self {
             solid: Vec::new(),
             sides: Sides::default(),
+            solid_looks: Vec::new(),
             translucent: Vec::new(),
+            translucent_looks: Vec::new(),
             packed: Vec::new(),
             solid_tints: Vec::new(),
             visibility: ALL_VISIBLE,
@@ -411,7 +476,9 @@ impl SectionMesh {
     /// Retain geometry capacity after an upload, but none of its old contents.
     pub fn clear(&mut self) {
         self.solid.clear();
+        self.solid_looks.clear();
         self.translucent.clear();
+        self.translucent_looks.clear();
         self.packed.clear();
         self.solid_tints.clear();
         self.block_entities.clear();
@@ -427,6 +494,8 @@ impl SectionMesh {
             + self.translucent.capacity() * std::mem::size_of::<TerrainVertex>()
             + self.packed.capacity() * std::mem::size_of::<[u32; 6]>()
             + self.solid_tints.capacity() * std::mem::size_of::<u32>()
+            + (self.solid_looks.capacity() + self.translucent_looks.capacity())
+                * std::mem::size_of::<QuadLook>()
             + self.block_entities.capacity() * std::mem::size_of::<([i32; 3], u32)>()
             + self.lights.capacity() * std::mem::size_of::<([i32; 3], u32)>()
             + self.sprite_layers.capacity() * std::mem::size_of::<u16>()
@@ -439,10 +508,10 @@ impl SectionMesh {
         if !self.solid_tints.is_empty() {
             self.solid_tints.resize(quads, packed::UNKNOWN_TINT);
         }
-        self.sides = sides::sort_tinted(&mut self.solid, &mut self.solid_tints);
+        self.sides = sides::sort_tinted(&mut self.solid, &mut self.solid_tints, &mut self.solid_looks);
         self.bounds = self.compute_bounds();
         self.packed.clear();
-        if packed::packing() && quads > 0 && self.solid_tints.len() == quads {
+        if packed::packing() && quads > 0 && self.solid_tints.len() == quads && self.solid_looks.is_empty() {
             self.packed = packed::layout(&self.solid, &self.solid_tints);
         }
         self.solid_tints.clear();
@@ -1578,6 +1647,9 @@ pub struct Mesher<'a> {
     /// A `shaders/` pack draws the terrain (with or without its `oldLighting`): fluid tops are
     /// split into triangles as Iris splits them (`fluid::splits_north_east`).
     pub shader_pack: bool,
+    /// Write each quad's `QuadLook` (tint, directional shade, per-corner AO) beside its
+    /// vertices, for a running native pack that reads `shade`/`ao` (or the biome `tint`).
+    pub looks: bool,
     pub assets: &'a Assets,
     pub render: &'a RenderAssets,
     pub tables: &'a MeshTables,
@@ -1675,6 +1747,7 @@ impl Mesher<'_> {
                             self.shader_pack_lighting,
                             self.separate_ao,
                             self.shader_pack,
+                            self.looks,
                         );
                         fluid::tesselate(self.tables, shade, pad, water, &mut out, [x, y, z]);
                     }
@@ -1874,6 +1947,19 @@ impl Mesher<'_> {
             }
             None => tint,
         };
+        // Vanilla's directional shade of this face (the look a pack reads), whether or not
+        // the running pack lights faces itself (`directional` above).
+        let vanilla_shade = if !q.shade {
+            1.0
+        } else {
+            lighting::cardinal(self.nether_shading, shade_face)
+        };
+        let look_base = QuadLook::new(
+            tint.unwrap_or(0xFF_FFFF),
+            vanilla_shade,
+            q.facing as u32,
+            ao_factor,
+        );
         // Fusion's and then OptiFine's connected textures: another sprite, or one per quarter,
         // and the overlays drawn over it (a few per face at most; more are dropped).
         let (fusion, connected) = (&self.render.fusion, &self.render.connected);
@@ -1983,17 +2069,26 @@ impl Mesher<'_> {
             TileLayer::Skip | TileLayer::Default => own,
         };
         match pick {
-            Pick::Keep => self.quad(out, solid_leaves, own, corners.map(|c| c.0), tint),
-            Pick::Tile(t) => self.quad(out, solid_leaves, tile(t), corners.map(|c| c.0), tint),
+            Pick::Keep => self.quad(out, solid_leaves, own, corners.map(|c| c.0), tint, look_base),
+            Pick::Tile(t) => {
+                self.quad(out, solid_leaves, tile(t), corners.map(|c| c.0), tint, look_base)
+            }
             Pick::Quarters(tiles) => {
                 let cuts = cuts(&corners);
                 for s in cuts.windows(2) {
                     for t in cuts.windows(2) {
-                        let piece = [(s[0], t[0]), (s[1], t[0]), (s[1], t[1]), (s[0], t[1])]
-                            .map(|(s, t)| bilinear(&corners, s, t));
+                        let at = [(s[0], t[0]), (s[1], t[0]), (s[1], t[1]), (s[0], t[1])];
+                        let piece = at.map(|(s, t)| bilinear(&corners, s, t));
                         let quarter = quarter_of(&piece);
                         let piece = piece.map(|c| c.0);
-                        self.quad(out, solid_leaves, tile(tiles[quarter]), piece, tint);
+                        self.quad(
+                            out,
+                            solid_leaves,
+                            tile(tiles[quarter]),
+                            piece,
+                            tint,
+                            look_base.piece(at),
+                        );
                     }
                 }
             }
@@ -2033,11 +2128,12 @@ impl Mesher<'_> {
                 opaque: false,
             };
             let whole = vertices(tint, standard());
+            let look = look_base.tinted(tint.unwrap_or(0xFF_FFFF));
             for s in cuts.windows(2) {
                 for t in cuts.windows(2) {
-                    let piece = [(s[0], t[0]), (s[1], t[0]), (s[1], t[1]), (s[0], t[1])]
-                        .map(|(s, t)| bilinear(&whole, s, t).0);
-                    self.quad_as(out, false, tile, piece, false, tint);
+                    let at = [(s[0], t[0]), (s[1], t[0]), (s[1], t[1]), (s[0], t[1])];
+                    let piece = at.map(|(s, t)| bilinear(&whole, s, t).0);
+                    self.quad_as(out, false, tile, piece, false, tint, look.piece(at));
                 }
             }
         }
@@ -2051,8 +2147,9 @@ impl Mesher<'_> {
         tile: TileLayer,
         v: [TerrainVertex; 4],
         tint: Option<u32>,
+        look: QuadLook,
     ) {
-        self.quad_as(out, solid_leaves, tile, v, true, tint);
+        self.quad_as(out, solid_leaves, tile, v, true, tint, look);
     }
     /// Whether [`Mesher::quad`] draws `tile` in the translucent pass.
     fn translucent(&self, tile: TileLayer) -> bool {
@@ -2081,6 +2178,7 @@ impl Mesher<'_> {
         mut v: [TerrainVertex; 4],
         by_sprite: bool,
         tint: Option<u32>,
+        look: QuadLook,
     ) {
         let TileLayer::Layer {
             layer,
@@ -2114,6 +2212,17 @@ impl Mesher<'_> {
             vertex.layer = layer;
         }
         target.extend(v);
+        if self.looks {
+            let (looks, quads) = match translucent {
+                true => (&mut out.translucent_looks, out.translucent.len() / 4),
+                false => (&mut out.solid_looks, out.solid.len() / 4),
+            };
+            let prior = quads - 1;
+            if looks.len() != prior {
+                looks.resize(prior, QuadLook::default());
+            }
+            looks.push(look);
+        }
         if !translucent {
             // Quads other code put in `solid` (lava) have no tint known.
             let quad = out.solid.len() / 4 - 1;

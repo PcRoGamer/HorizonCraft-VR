@@ -25,7 +25,7 @@
 //! cutout ones, so one pass over all of them draws the runs it drew before.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{OPAQUE_LAYER, TerrainVertex};
+use super::{OPAQUE_LAYER, QuadLook, TerrainVertex};
 
 /// The buckets in mesh order: +X, +Z, other, +Y, -Z, -X, -Y. Seen from
 /// above (+Y, the commonest case), each pair of horizontal sides with a
@@ -243,19 +243,26 @@ fn bucket(quad: &[TerrainVertex; 4]) -> usize {
 /// sort key), so coplanar overlays still draw over their base.
 #[cfg(test)]
 fn sort(solid: &mut Vec<TerrainVertex>) -> Sides {
-    sort_tinted(solid, &mut Vec::new())
+    sort_tinted(solid, &mut Vec::new(), &mut Vec::new())
 }
 
-/// `sort`, moving each quad's tint in `tints` (one per quad, or none) with it.
-pub fn sort_tinted(solid: &mut Vec<TerrainVertex>, tints: &mut Vec<u32>) -> Sides {
+/// `sort`, moving each quad's tint in `tints` and look in `looks` (one per
+/// quad, either may be empty) with it.
+pub fn sort_tinted(
+    solid: &mut Vec<TerrainVertex>,
+    tints: &mut Vec<u32>,
+    looks: &mut Vec<QuadLook>,
+) -> Sides {
     let grouped = GROUPED.load(Ordering::Relaxed);
-    SORT_SCRATCH.with_borrow_mut(|scratch| sort_with(solid, tints, grouped, scratch))
+    SORT_SCRATCH.with_borrow_mut(|scratch| sort_with(solid, tints, looks, grouped, scratch))
 }
 
 /// `sort`, with all the opaque parts first when `grouped`.
 #[cfg(test)]
 fn sort_parts(solid: &mut Vec<TerrainVertex>, grouped: bool) -> Sides {
-    SORT_SCRATCH.with_borrow_mut(|scratch| sort_with(solid, &mut Vec::new(), grouped, scratch))
+    SORT_SCRATCH.with_borrow_mut(|scratch| {
+        sort_with(solid, &mut Vec::new(), &mut Vec::new(), grouped, scratch)
+    })
 }
 
 /// `sort`'s buffers, kept by each meshing thread so sorting a mesh allocates
@@ -267,6 +274,7 @@ struct SortScratch {
     keys: Vec<u64>,
     sorted: Vec<[TerrainVertex; 4]>,
     tints: Vec<u32>,
+    looks: Vec<QuadLook>,
 }
 thread_local! {
     static SORT_SCRATCH: std::cell::RefCell<SortScratch> = Default::default();
@@ -281,6 +289,7 @@ fn total_order_key(v: f32) -> u32 {
 fn sort_with(
     solid: &mut Vec<TerrainVertex>,
     tints: &mut Vec<u32>,
+    looks: &mut Vec<QuadLook>,
     grouped: bool,
     scratch: &mut SortScratch,
 ) -> Sides {
@@ -353,6 +362,12 @@ fn sort_with(
             sorted_tints.clear();
             sorted_tints.extend(keys.iter().map(|&k| tints[(k & 0xFF_FFFF) as usize]));
             std::mem::swap(tints, sorted_tints);
+        }
+        if looks.len() == quads_len {
+            let sorted_looks = &mut scratch.looks;
+            sorted_looks.clear();
+            sorted_looks.extend(keys.iter().map(|&k| looks[(k & 0xFF_FFFF) as usize]));
+            std::mem::swap(looks, sorted_looks);
         }
     }
     Sides {

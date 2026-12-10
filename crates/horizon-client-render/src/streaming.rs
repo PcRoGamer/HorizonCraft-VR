@@ -264,6 +264,7 @@ struct MeshSettings {
     shader_pack_lighting: bool,
     separate_ao: bool,
     shader_pack: bool,
+    looks: bool,
     zoom: BiomeZoom,
     blend_radius: i32,
     smooth_lighting: bool,
@@ -521,6 +522,9 @@ pub struct Streaming {
     /// A `shaders/` pack draws the terrain: fluid tops split as Iris splits them
     /// (`Mesher::shader_pack`).
     pub shader_pack: bool,
+    /// A native shader pack reads terrain looks (`Mesher::looks`): each quad's tint,
+    /// directional shade and per-corner AO are kept beside its vertices.
+    pub looks: bool,
     /// `BiomeManager`'s zoom seed (the hashed world seed) and `biomeBlendRadius`.
     pub biome_zoom: BiomeZoom,
     pub biome_blend: i32,
@@ -987,6 +991,7 @@ impl<G: ChunkGenerator> Jobs<G> {
                     shader_pack_lighting: settings.shader_pack_lighting,
                     separate_ao: settings.separate_ao,
                     shader_pack: settings.shader_pack,
+                    looks: settings.looks,
                     zoom: settings.zoom,
                     blend_radius: settings.blend_radius,
                     smooth_lighting: settings.smooth_lighting,
@@ -1101,6 +1106,7 @@ impl Streaming {
             shader_pack_lighting: false,
             separate_ao: false,
             shader_pack: false,
+            looks: false,
             biome_zoom: BiomeZoom::new(0),
             biome_blend: 2,
             smooth_lighting: true,
@@ -2072,6 +2078,7 @@ impl Streaming {
                             shader_pack_lighting: self.shader_pack_lighting,
                             separate_ao: self.separate_ao,
                             shader_pack: self.shader_pack,
+                            looks: self.looks,
                             zoom: self.biome_zoom,
                             blend_radius: self.biome_blend,
                             smooth_lighting: self.smooth_lighting,
