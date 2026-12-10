@@ -39,6 +39,11 @@ struct Globals {
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
     // entities come forward (`fs_entity_clipped`), 0 without one; z 1 with a clip plane.
     world_view: vec4<f32>,
+    // VR's single-pass stereo (gfx/stereo.rs): each eye's view_proj, inverse_view and
+    // lens (x the aspect, y tan(fov/2), misc.z and misc.w's), both the one view's otherwise.
+    stereo_view_proj: array<mat4x4<f32>, 2>,
+    stereo_inverse_view: array<mat4x4<f32>, 2>,
+    stereo_lens: array<vec4<f32>, 2>,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var atlas: texture_2d<f32>;

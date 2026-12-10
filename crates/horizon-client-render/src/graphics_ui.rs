@@ -1331,9 +1331,6 @@ impl Item {
             Item::Horizon(H::TranslucentBatching) => {
                 g.translucent_batching && crate::graphics::translucent_batching_offered()
             }
-            Item::Horizon(H::HdrSmoothGradients) => {
-                g.hdr_smooth_gradients && crate::graphics::smooth_gradients_offered()
-            }
             Item::Horizon(H::OpaqueSplit) => g.opaque_split,
             Item::Vanilla(Opt::ViewBobbing) => s.view_bobbing,
             Item::Vanilla(Opt::Vsync) => s.vsync,

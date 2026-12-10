@@ -723,6 +723,7 @@ impl Game<'_> {
     /// After a successful authoritative server level tick pass.
     pub(in crate::game) fn native_level_tick_post(&mut self, level: LevelRef) {
         self.fire_level_tick_post(level);
+        crate::game::sdk_mods::level_tick(self, level.dimension_id());
     }
     /// Before one of vanilla's HUD layers is drawn (`RenderGuiLayerEvent.Pre`):
     /// draw here to put something below the layer, or set `canceled` to hide
@@ -918,6 +919,7 @@ impl Game<'_> {
     /// (`native_shake_matrix`).
     pub(in crate::game) fn native_camera_shake(&self, partial: f32, shake: &mut Shake) {
         self.fire_camera_shake(partial, shake);
+        self.sdk_camera_shake(partial, shake);
     }
     /// Final scaled third-person camera distance, before visual-shape collision clipping.
     /// `entity` includes its living scale/distance and optional mount scale/distance.
@@ -1246,6 +1248,7 @@ impl Game<'_> {
         screen: &ScreenView<'_>,
     ) {
         self.fire_screen_render_post(draw, screen);
+        self.sdk_screen_render_post(draw, screen);
     }
     /// A mouse button went down over the open screen
     /// (`ScreenEvent.MouseButtonPressed.Pre`, vanilla's
@@ -1274,6 +1277,7 @@ impl Game<'_> {
         canceled: &mut bool,
     ) {
         self.fire_screen_mouse_button_pressed_pre(screen, button, modifiers, canceled);
+        self.sdk_screen_click(screen, button, canceled);
     }
     /// A mouse button went up over the open screen
     /// (`ScreenEvent.MouseButtonReleased.Pre`, vanilla's
@@ -1370,6 +1374,7 @@ impl Game<'_> {
         canceled: &mut bool,
     ) {
         self.fire_screen_key_pressed_pre(screen, key, repeat, modifiers, canceled);
+        self.sdk_screen_key(screen, key, canceled);
     }
     /// Before an open screen handles a named key's release (same screen gate as key presses).
     /// Cancel bypasses screen handling; physical keys and mapped keyboard hold/toggle state release.
@@ -1426,6 +1431,7 @@ impl Game<'_> {
         canceled: &mut bool,
     ) {
         self.fire_screen_char_typed_pre(screen, c, modifiers, field, canceled);
+        self.sdk_screen_char(screen, c, canceled);
     }
     /// A left or right (`right`) press at `at` (GUI pixels from the screen's
     /// top left, so outside it too) on block `block`'s screen, a mod's, over
@@ -1509,6 +1515,7 @@ impl Game<'_> {
         commands: &mut Vec<mod_api::Command>,
     ) {
         self.fire_register_commands(commands);
+        self.sdk_register_commands(commands);
     }
     /// Execute a parsed mod command with its origin and effective permission.
     pub(in crate::game) fn native_run_mod_command(

@@ -107,8 +107,6 @@ fn main() -> ExitCode {
         Some("hooks") => sdk_cmds::hooks(&args[1..]),
         Some("sdk") => sdk_cmds::sdk(&args[1..]),
         Some("fits") => return sdk_cmds::fits(entry, &args[1..]),
-        Some("run") => run(&args[1..]),
-        Some("check") => check(&args[1..]),
         Some("android") => android::main(&args[1..]),
         Some("registry") => registry::main(&args[1..]),
         Some("use-jar") => jar::run(&args[1..]),

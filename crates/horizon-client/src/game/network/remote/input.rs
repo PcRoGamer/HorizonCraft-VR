@@ -28,7 +28,7 @@ impl Game<'_> {
         // chosen since the last tick (the wheel, the last tick's number keys, the
         // server's SetHeldSlot) goes out before anything else of this tick.
         self.remote_send_carried();
-        if stop || !ready {
+        if (stop && !Self::vr_mining_held()) || !ready {
             self.stop_remote_mining();
         }
         if !ready {
@@ -38,6 +38,7 @@ impl Game<'_> {
         }
         let (attack, use_item) = (self.left, self.right);
         input.tick(&mut RemoteInputWorld(self), attack, use_item);
+        self.remote_vr_blows();
         // Minecraft.tick counts `missTime` down after `handleKeybinds`, so a miss's 10
         // ticks start after this tick's attack.
         if self.clicks.miss_time > 0 {

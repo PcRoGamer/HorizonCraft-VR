@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod vr_pack;
+
 /// This release's version: release.yml builds it with `HORIZON_VERSION` from the tag
 /// (docs/versioning.md); a build from source says Cargo.toml's.
 const VERSION: &str = match option_env!("HORIZON_VERSION") {
@@ -21,6 +23,7 @@ Usage: horizon-prepare [--prepare] [--server-jar PATH] [--minecraft-dir PATH] [-
        horizon-prepare --check [--root PATH] [--output PATH]
        horizon-prepare --launch-api [--root PATH]
        horizon-prepare compile-exporters [--root PATH]
+       horizon-prepare device [--root PATH] [--output PATH] [--derived PATH_OR_URL] [--cache-dir PATH]
        horizon-prepare sounds [--minecraft-dir PATH] [--version-json PATH] [--assets-dir PATH] [--root PATH] [--output PATH]
        horizon-prepare panorama [--minecraft-dir PATH] [--version-json PATH] [--assets-dir PATH] [--root PATH] [--output PATH]
        horizon-prepare fonts [--minecraft-dir PATH] [--version-json PATH] [--assets-dir PATH] [--root PATH] [--output PATH]
@@ -58,6 +61,12 @@ Usage: horizon-prepare [--prepare] [--server-jar PATH] [--minecraft-dir PATH] [-
                         {\"fraction\": F} as the work advances (0 to 1), {\"error\": ...} on failure
   --launch-api          Print what this preparer supports as JSON (the Launch API's version, the
                         pinned Minecraft and Java, the resources' layout, the options) and exit 0
+  device                Download the pinned game files from Mojang (SHA-1 checked) and unpack
+                        them with the derived pack: no Java, no launcher install (Android's
+                        first-run flow). --derived takes the pack's zip path or https URL
+                        (default: horizon-derived.zip beside this program); downloads are
+                        cached under <root>/.local/horizon-device/<version> unless
+                        --cache-dir says otherwise
 
 Needs Minecraft played once from the official launcher, and Java of the version
 research-lock.json pins. Releases use a runtime; development or changed exporters need a JDK.
@@ -77,6 +86,74 @@ launcher's asset store into the same folder, checking every file. It is optional
 game is silent. Nothing is downloaded; it needs the version played once from the official launcher.
 ";
 
+/// `horizon-prepare vr-pack` (`vr_pack`): the server jar from Mojang if needed, the
+/// resources from the official launcher's copy, then `horizon-derived.zip` beside this
+/// program, for Horizon VR on the headset.
+fn vr_pack_main() -> ExitCode {
+    let log = |line: &str| {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    let Some(root) = default_root() else {
+        log("error: no research-lock.json beside this program: keep the folder's files together");
+        return ExitCode::from(2);
+    };
+    log("Horizon VR: making horizon-derived.zip from your own Minecraft: Java Edition");
+    log("(play Minecraft once from the official launcher first, so its files are on this computer)\n");
+    let run = || -> Result<(PathBuf, usize), String> {
+        let lock = horizon_prepare::artifacts::Lock::read(&root)?;
+        let sha1 = lock
+            .json
+            .get("minecraft")
+            .and_then(|m| m.get("server_sha1"))
+            .and_then(|v| v.as_str())
+            .ok_or("research-lock.json has no server_sha1")?
+            .to_owned();
+        let manifest = lock
+            .json
+            .get("minecraft")
+            .and_then(|m| m.get("manifest_sha1"))
+            .and_then(|v| v.as_str())
+            .ok_or("research-lock.json has no manifest_sha1")?
+            .to_owned();
+        vr_pack::version_file(&root, &lock.version, &manifest, &log)?;
+        let server_jar = std::env::var_os("HORIZON_SERVER_JAR")
+            .map(PathBuf::from)
+            .map_or_else(|| vr_pack::server_jar(&root, &sha1, &log), Ok)?;
+        let options = horizon_prepare::Options {
+            root: root.clone(),
+            import: true,
+            minecraft_dir: std::env::var_os("HORIZON_MINECRAFT_DIR").map(PathBuf::from),
+            server_jar: Some(server_jar),
+            java_home: None,
+            inputs: Default::default(),
+            output: None,
+        };
+        let resources = horizon_prepare::prepare_with_progress(&options, &log, &|_| {})?;
+        let out = root.join("horizon-derived.zip");
+        log("Zipping horizon-derived.zip");
+        let files = vr_pack::zip_derived(&resources, &out)?;
+        Ok((out, files))
+    };
+    match run() {
+        Ok((out, files)) => {
+            log(&format!("\nDone: {} ({files} files).", out.display()));
+            log("It is made from Mojang's game: keep it for yourself, do not share it. / Non condividerlo.");
+            if let Err(e) = vr_pack::share(&out, &log) {
+                log(&format!("\nCould not offer it on the network ({e}): copy it to the headset with a cable,"));
+                log("into Android/data/dev.horizonlab.horizon/files/ (see the README).");
+                log("Non riesco a offrirlo in rete: copialo nel visore col cavo (vedi il README).");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            log(&format!("\nerror: {e}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The folder with research-lock.json: beside the executable in a release folder, else the
 /// current folder or one above it (a checkout, with the binary in target/).
 fn default_root() -> Option<PathBuf> {
@@ -92,7 +169,93 @@ fn default_root() -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// `device`: Mojang downloads + derived pack, no Java (see device.rs).
+fn device_main() -> ExitCode {
+    let mut root: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut derived: Option<String> = None;
+    let mut cache: Option<PathBuf> = None;
+    let mut args = std::env::args_os().skip(2);
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        let (flag, inline) = match text.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => {
+                (flag.to_string(), Some(value.to_string()))
+            }
+            _ => (text.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, String> {
+            match &inline {
+                Some(v) => Ok(v.clone()),
+                None => args
+                    .next()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .ok_or_else(|| format!("{name} needs a value")),
+            }
+        };
+        let parsed = match flag.as_str() {
+            "--root" => value("--root").map(|v| root = Some(PathBuf::from(v))),
+            "--output" => value("--output").map(|v| output = Some(PathBuf::from(v))),
+            "--derived" => value("--derived").map(|v| derived = Some(v)),
+            "--cache-dir" => value("--cache-dir").map(|v| cache = Some(PathBuf::from(v))),
+            "-h" | "--help" => {
+                print!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            _ => Err(format!("unrecognized argument: {text}")),
+        };
+        if let Err(e) = parsed {
+            eprintln!("horizon-prepare: error: {e}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    }
+    let Some(root) = root.or_else(default_root) else {
+        eprintln!(
+            "horizon-prepare: error: no research-lock.json beside this program or above the current folder; pass --root"
+        );
+        return ExitCode::from(2);
+    };
+    let lock = match horizon_prepare::artifacts::Lock::read(&root) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let output =
+        horizon_prepare::resources_dir(&root, &lock.version, output.as_deref());
+    let log = |line: &str| {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    match horizon_prepare::device::prepare_device(
+        &root,
+        &output,
+        derived.as_deref(),
+        cache.as_deref(),
+        &log,
+    ) {
+        Ok(dir) => {
+            log(&format!("Done: {}", dir.display()));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("device") {
+        return device_main();
+    }
+    if std::env::args().nth(1).as_deref() == Some("vr-pack") {
+        let code = vr_pack_main();
+        vr_pack::pause();
+        return code;
+    }
     let mut options = horizon_prepare::Options {
         root: PathBuf::new(),
         import: false,

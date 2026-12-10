@@ -104,6 +104,64 @@ fn round_to_u16(v: f32) -> u16 {
     let whole = v as u32;
     (whole + u32::from(v - whole as f32 >= 0.5)) as u16
 }
+/// What a shader pack's terrain inputs need beside the vertex, whose colour holds vanilla's
+/// product of them: one per quad while the running pack takes them (`Mesher::looks`).
+///
+/// - word 0: the tint (0xBBGGRR, as the vertex colour holds it), bits 24..27 the face's shade
+///   (`SHADES`' index + 1; 0: no look), bits 27..30 the face (`Direction` order);
+/// - word 1: each corner's ambient occlusion before the shade (`floor(ao * 255)`), corner 0 low.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct QuadLook(pub [u32; 2]);
+/// The directional shades a face can have, by `QuadLook`'s code 1..5.
+/// (A fluid's side takes the top's shade times its own: 0.72 and 0.54 under Nether shading.)
+pub const SHADES: [f32; 7] = [0.5, 0.6, 0.8, 0.9, 1.0, 0.72, 0.54];
+impl QuadLook {
+    /// `tint` as 0xRRGGBB, `shade` one of `SHADES` (another reads as 1), `ao` each corner's
+    /// brightness 0..1.
+    pub(crate) fn new(tint: u32, shade: f32, face: u32, ao: [f32; 4]) -> Self {
+        let code = SHADES
+            .iter()
+            .position(|&s| (s - shade).abs() < 1e-4)
+            .map_or(5, |i| i as u32 + 1);
+        let rgb = (tint >> 16 & 255) | (tint & 0xFF00) | (tint & 255) << 16;
+        let ao = ao
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (lighting::gray(b).clamp(0, 255) as u32) << (8 * i))
+            .sum();
+        Self([rgb | code << 24 | (face & 7) << 27, ao])
+    }
+    /// This quad's look on a piece of it whose corners are at `(s, t)` of the quad (`bilinear`).
+    fn piece(self, at: [(f32, f32); 4]) -> Self {
+        let ao = |i: usize| (self.0[1] >> (8 * i) & 255) as f32;
+        let corners = at.map(|(s, t)| {
+            let w = bilinear_weights(s, t);
+            (0..4).map(|i| w[i] * ao(i)).sum::<f32>().round() as u32
+        });
+        let ao = corners
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| a.min(255) << (8 * i));
+        Self([self.0[0], ao.sum()])
+    }
+    /// The same look with another tint (0xRRGGBB): an overlay's.
+    fn tinted(self, tint: u32) -> Self {
+        let rgb = (tint >> 16 & 255) | (tint & 0xFF00) | (tint & 255) << 16;
+        Self([self.0[0] & !0xFF_FFFF | rgb, self.0[1]])
+    }
+}
+
+/// Each corner's weight at `(s, t)` of a quad, on the triangle of its 0-2 diagonal the point is
+/// on, as the quad's triangles interpolate it.
+fn bilinear_weights(s: f32, t: f32) -> [f32; 4] {
+    if s >= t {
+        [1.0 - s, s - t, t, 0.0]
+    } else {
+        [1.0 - t, 0.0, s, t - s]
+    }
+}
+
 /// Fixed-point steps per unit of `TerrainVertex` UVs, which span `[0, 2)`.
 pub const UV_STEPS: f32 = 32768.0;
 /// A model quad's own UVs in `TerrainVertex` fixed point, the packing
@@ -525,57 +583,6 @@ impl TerrainSource {
     }
 }
 
-/// What a shader pack's terrain inputs need beside the vertex, whose colour holds vanilla's
-/// product of them: one per quad while the running pack takes them (`Mesher::looks`), and in the
-/// arena one per slot (a compact record's, or each of a quad's four vertices).
-///
-/// - word 0: the tint (0xBBGGRR, as the vertex colour holds it), bits 24..27 the face's shade
-///   (`SHADES`' index + 1; 0: no look), bits 27..30 the face (`Direction` order);
-/// - word 1: each corner's ambient occlusion before the shade (`floor(ao * 255)`), corner 0 low.
-///
-/// The light level the surface gives off is the vertex's (`giving_off`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct QuadLook(pub [u32; 2]);
-/// The directional shades a face can have, by `QuadLook`'s code 1..5.
-/// (A fluid's side takes the top's shade times its own: 0.72 and 0.54 under Nether shading.)
-pub const SHADES: [f32; 7] = [0.5, 0.6, 0.8, 0.9, 1.0, 0.72, 0.54];
-impl QuadLook {
-    /// `tint` as 0xRRGGBB, `shade` one of `SHADES` (another reads as 1), `ao` each corner's
-    /// brightness 0..1.
-    pub(crate) fn new(tint: u32, shade: f32, face: u32, ao: [f32; 4]) -> Self {
-        let code = SHADES
-            .iter()
-            .position(|&s| (s - shade).abs() < 1e-4)
-            .map_or(5, |i| i as u32 + 1);
-        let rgb = (tint >> 16 & 255) | (tint & 0xFF00) | (tint & 255) << 16;
-        let ao = ao
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| (lighting::gray(b).clamp(0, 255) as u32) << (8 * i))
-            .sum();
-        Self([rgb | code << 24 | (face & 7) << 27, ao])
-    }
-    /// This quad's look on a piece of it whose corners are at `(s, t)` of the quad (`bilinear`).
-    fn piece(self, at: [(f32, f32); 4]) -> Self {
-        let ao = |i: usize| (self.0[1] >> (8 * i) & 255) as f32;
-        let corners = at.map(|(s, t)| {
-            let w = bilinear_weights(s, t);
-            (0..4).map(|i| w[i] * ao(i)).sum::<f32>().round() as u32
-        });
-        let ao = corners
-            .iter()
-            .enumerate()
-            .map(|(i, &a)| a.min(255) << (8 * i));
-        Self([self.0[0], ao.sum()])
-    }
-    /// The same look with another tint (0xRRGGBB): an overlay's.
-    fn tinted(self, tint: u32) -> Self {
-        let rgb = (tint >> 16 & 255) | (tint & 0xFF00) | (tint & 255) << 16;
-        Self([self.0[0] & !0xFF_FFFF | rgb, self.0[1]])
-    }
-}
-
 pub struct SectionMesh {
     pub solid: Vec<TerrainVertex>,
     /// One source per quad when a shader pack meshes terrain; independent of its sprite
@@ -585,11 +592,13 @@ pub struct SectionMesh {
     /// until `sort_solid`, which the meshing workers call; `solid` is in
     /// model order before.
     pub sides: Sides,
+    /// One look a quad (`QuadLook`) while the mesher writes them (`Mesher::looks`); empty
+    /// otherwise. In solid draw order, like `solid_tints` (which it supersedes for packs).
+    pub solid_looks: Vec<QuadLook>,
     pub translucent: Vec<TerrainVertex>,
     pub translucent_sources: Vec<TerrainSource>,
     /// One look a quad (`QuadLook`) while the mesher writes them (`Mesher::looks`); empty
     /// otherwise.
-    pub solid_looks: Vec<QuadLook>,
     pub translucent_looks: Vec<QuadLook>,
     /// Whether `packed` holds far tile records (`lod::packed`) rather than
     /// section records (`mesher::packed`): the two are read apart, by the base
@@ -629,9 +638,9 @@ impl Default for SectionMesh {
             solid: Vec::new(),
             solid_sources: Vec::new(),
             sides: Sides::default(),
+            solid_looks: Vec::new(),
             translucent: Vec::new(),
             translucent_sources: Vec::new(),
-            solid_looks: Vec::new(),
             translucent_looks: Vec::new(),
             packed: Vec::new(),
             meshlets: Vec::new(),
@@ -1043,6 +1052,11 @@ pub struct MeshTables {
     colormaps: Vec<Arc<crate::environment::Colormap>>,
     water_colormap: Option<u16>,
 }
+/// The water sprites' layers (still in the low 15 bits, flowing from bit 16), with
+/// `WATER_LAYERS_SET`, once a mesher's tables know them: the VR look's water (terrain.wgsl
+/// `vr_water`) tells water from glass by them.
+pub static WATER_LAYERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub const WATER_LAYERS_SET: u32 = 0x8000;
 /// What a mod's fluid draws with ([`crate::fluid_models`]).
 #[derive(Clone, Copy)]
 struct ModFluidLayers {
@@ -1322,6 +1336,12 @@ impl MeshTables {
                 cover,
             });
         }
+        let water_still = layer("minecraft:block/water_still")?;
+        let water_flow = layer("minecraft:block/water_flow")?;
+        WATER_LAYERS.store(
+            u32::from(water_still) | u32::from(water_flow) << 16 | WATER_LAYERS_SET,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let mut tables = Self {
             solid: info.iter().map(|i| i.solid).collect(),
             full_faces: info
@@ -1331,8 +1351,8 @@ impl MeshTables {
             ao_info: lighting::AoInfo::build_table(&info),
             info,
             visibility,
-            water_still: layer("minecraft:block/water_still")?,
-            water_flow: layer("minecraft:block/water_flow")?,
+            water_still,
+            water_flow,
             water_overlay: layer("minecraft:block/water_overlay")?,
             lava_still: layer("minecraft:block/lava_still")?,
             lava_flow: layer("minecraft:block/lava_flow")?,
@@ -3395,15 +3415,6 @@ fn bilinear(c: &[(TerrainVertex, [f32; 2]); 4], s: f32, t: f32) -> (TerrainVerte
     let pos = [0, 1, 2].map(|k| mix(&|c| c.0.pos[k]));
     let uv = [0, 1].map(|k| mix(&|c| c.1[k]));
     (TerrainVertex::new(pos, uv, 0, color, light), uv)
-}
-/// Each corner's weight at `(s, t)` of a quad, on the triangle of its 0-2 diagonal the point is
-/// on, as the quad's triangles interpolate it.
-fn bilinear_weights(s: f32, t: f32) -> [f32; 4] {
-    if s >= t {
-        [1.0 - s, s - t, t, 0.0]
-    } else {
-        [1.0 - t, 0.0, s, t - s]
-    }
 }
 /// Vanilla's directional shade of a face pointing `face`, under Nether shading or not.
 pub(crate) fn cardinal_shade(nether: bool, face: ModelDirection) -> f32 {

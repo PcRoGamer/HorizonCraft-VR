@@ -45,10 +45,9 @@ pub fn open_folder(dir: &Path) {
     }
     #[cfg(not(target_os = "android"))]
     {
-    if let Err(e) = horizon_client::desktop::open_path(dir) {
-    }
-        log::warn!("Horizon: could not open {}: {e}", dir.display());
-    }
+        if let Err(e) = horizon_client::desktop::open_path(dir) {
+            log::warn!("Horizon: could not open {}: {e}", dir.display());
+        }
     }
 }
 /// `Blaze3D.openUri`: the system browser on the link.

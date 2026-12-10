@@ -102,14 +102,14 @@ pub fn capture(frame: &crate::gfx::Frame<'_>) {
 }
 
 /// `native_render_needs`: the world's depth, while a pass is set.
-pub fn needs(needs: &mut crate::gfx::native_render::RenderNeeds) {
+pub fn needs(needs: &mut crate::render_slots::RenderNeeds) {
     if active() {
         needs.world_depth = true;
     }
 }
 
 /// `native_world_drawn`: the pass over the world.
-pub fn draw(world: &mut crate::gfx::native_render::WorldDrawn<'_>) {
+pub fn draw(world: &mut crate::render_slots::WorldDrawn<'_>) {
     let passes: Vec<(String, Pass)> = match PASSES.lock() {
         Ok(p) => p.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
         Err(_) => return,
@@ -141,7 +141,7 @@ pub fn draw(world: &mut crate::gfx::native_render::WorldDrawn<'_>) {
 }
 
 fn draw_one(
-    world: &mut crate::gfx::native_render::WorldDrawn<'_>,
+    world: &mut crate::render_slots::WorldDrawn<'_>,
     id: &str,
     pass: &Pass,
     frame: &Captured,

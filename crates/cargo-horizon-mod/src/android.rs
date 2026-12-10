@@ -8,7 +8,8 @@
 //! - `android --bundle <mod.hnmod>`: adds the library to that source bundle
 //!   instead (its mixins stay for the PC launcher), written to the same place.
 //! - `--lib <file.so>`: pack a library built elsewhere; no build.
-use horizon_mods::index::native::{Bundle, MANIFEST, Manifest};
+use horizon_mod_package::index::native::Bundle;
+use horizon_mod_package::manifest::MANIFEST;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -19,7 +20,7 @@ const TARGET: &str = "aarch64-linux-android";
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
-    let lib = match super::flag(args, "--lib") {
+    let lib = match super::flag(args, "--lib")? {
         Some(lib) => PathBuf::from(lib),
         None => build(&root)?,
     };
@@ -27,29 +28,52 @@ pub fn main(args: &[String]) -> Result<(), String> {
     if !bytes.starts_with(b"\x7fELF") {
         return Err(format!("{}: not an ELF library", lib.display()));
     }
-    let (mut manifest, mut files) = match super::flag(args, "--bundle") {
+    let (manifest_text, mut files) = match super::flag(args, "--bundle")? {
         Some(path) => {
             let b = Bundle::read(Path::new(path))?;
-            (b.manifest, b.files)
+            let text = String::from_utf8(
+                b.files
+                    .get(MANIFEST)
+                    .ok_or_else(|| format!("{MANIFEST} missing in bundle"))?
+                    .clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            (text, b.files)
         }
         None => {
             let path = root.join(MANIFEST);
-            let text = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let m: Manifest =
-                serde_json::from_slice(&text).map_err(|e| format!("{MANIFEST}: {e}"))?;
-            (m, Default::default())
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            (text, Default::default())
         }
     };
+    let manifest = horizon_mod_package::Manifest::parse(&manifest_text)?;
     let inner = format!("bin/{TARGET}/lib{}.so", manifest.id);
-    if let Some(old) = manifest.binaries.insert(TARGET.into(), inner.clone()) {
+    if let Some(old) = manifest
+        .native
+        .as_ref()
+        .and_then(|n| n.binaries.get(TARGET))
+        .cloned()
+    {
         files.remove(&old);
     }
-    manifest.check()?;
+    let mut doc = manifest_text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("{MANIFEST}: {e}"))?;
+    let native = doc["native"]
+        .as_table_mut()
+        .ok_or_else(|| format!("{MANIFEST}: no [native] section"))?;
+    let mut binaries = native
+        .get("binaries")
+        .and_then(|b| b.as_inline_table().cloned())
+        .unwrap_or_default();
+    binaries.insert(TARGET, toml_edit::Value::from(inner.as_str()));
+    native["binaries"] = toml_edit::Item::Value(toml_edit::Value::InlineTable(binaries));
+    let manifest_text = doc.to_string();
+    // The edited text must still parse as the bundle's manifest.
+    horizon_mod_package::Manifest::parse(&manifest_text)?;
     files.insert(inner, bytes);
-    files.insert(
-        MANIFEST.into(),
-        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?,
-    );
+    files.insert(MANIFEST.into(), manifest_text.into_bytes());
     let dir = root.join("target/horizon-mod");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("{}.hnmod", manifest.id));

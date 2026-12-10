@@ -187,7 +187,7 @@ pub(super) struct MenuCursor {
     /// A shortcut put the focus here: not where the screen reopens.
     shortcut_focus: Option<Rect>,
     /// A pointer event the pad or the keyboard sends is being handled.
-    pub(super) synthetic: bool,
+    pub(in crate::game) synthetic: bool,
     /// The pad's pointer event being handled reaches the mods' mouse hooks (`pad_synthetic_event`).
     hooks_hear: bool,
     /// The keyboard's focus sends the pointer event being handled (`Game::key_focus_sends`).

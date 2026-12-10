@@ -25,6 +25,11 @@ use super::raw_backlog::Received;
 use super::remote_chunks::{ChunkDecoder, ChunkFormat, Next};
 use super::render_tick::{mob_tracking_body, player_tracking_body};
 use super::{Dim, Game, Mining, Screen, level_sounds::LevelSound};
+/// VR blows not yet dug, each a number of ticks of digging (`Game::remote_vr_blows`).
+pub(super) static VR_BLOWS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Until when a break started by a VR blow is kept between blows (`Game::vr_mining_held`).
+pub(super) static VR_MINING_HOLD: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
 use crate::game::api_values::TryIntoApi;
 use horizon_client::actions::Action;
 use horizon_client::first_person::{Hand, SwingAnimation};
@@ -1374,6 +1379,53 @@ impl Game<'_> {
     fn remote_mining(&mut self, start: bool) -> bool {
         self.remote_mining_body(start)
     }
+
+    /// VR: a block struck by hand keeps its crack between the blows (`VR_MINING_HOLD`): the
+    /// break is not aborted when the blow's click ends, so the server's clock runs on and
+    /// the next blow on that block goes on from where this one left it.
+    fn vr_mining_held() -> bool {
+        VR_MINING_HOLD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// VR: the blows the hand struck since the last tick. Each one starts the break if it is
+    /// a new block (or plays the hit) and digs its ticks at once, with one swing; between
+    /// blows nothing digs, so the crack stays as it is.
+    fn remote_vr_blows(&mut self) {
+        let blows = std::mem::take(
+            &mut *VR_BLOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for ticks in blows {
+            let running = self
+                .remote
+                .as_ref()
+                .and_then(|r| r.is_destroying.then_some(r.destroying).flatten());
+            self.remote_mining(true);
+            let now = self
+                .remote
+                .as_ref()
+                .and_then(|r| r.is_destroying.then_some(r.destroying).flatten());
+            if let (Some((before, _, _)), Some((pos, _, _))) = (running, now)
+                && before == pos
+                && let Some(hit) = self.pick()
+            {
+                self.breaking_block_effects(hit.pos, hit.face, true);
+            }
+            for _ in 0..ticks {
+                if !self.remote.as_ref().is_some_and(|r| r.is_destroying) {
+                    break;
+                }
+                if let Some(r) = self.remote.as_mut() {
+                    r.destroy_delay = 0;
+                }
+                self.remote_mining(false);
+            }
+            self.swing_arm();
+            self.send(S::Punch(Empty));
+        }
+    }
     fn veto_mining_prediction(
         &self,
         pos: [i32; 3],
@@ -2122,6 +2174,11 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
         } else {
             mod_api::InteractionAttempt::Press
         };
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        if horizon_xr::active() {
+            self.0.xr_left_use(|game| game.remote_use(attempt));
+            return;
+        }
         self.0.remote_use(attempt);
     }
     fn pick(&mut self) {

@@ -1,6 +1,6 @@
 //! Prebuilt native mods (docs/android-mods.md): where the game can't build a
 //! `.hnmod` from its sources (Android), it opens the library the bundle
-//! carries for this target (`binaries` in `horizon-native.json`) and calls it
+//! carries for this target (`[native] binaries` in its `horizon-mod.toml`) and calls it
 //! through `horizon-native-abi` at its tick, HUD, keys and commands. A
 //! bundle with no library for this target gets a row saying so.
 //!
@@ -14,7 +14,7 @@ use horizon_client::{
     hud::HudBatch,
     mod_list::{self, Installed, NativePage},
 };
-use horizon_mods::index::native::Bundle;
+use horizon_mod_package::index::native::Bundle;
 use horizon_native_abi::{
     State,
     host::{Loaded, Outbox},
@@ -156,7 +156,12 @@ pub(super) fn scan(
             continue;
         }
         let title = format!("{} {}", m.id, m.version);
-        let Some((target, inner)) = target.and_then(|t| m.binaries.get(t).map(|p| (t, p))) else {
+        let Some((target, inner)) = target.and_then(|t| {
+            m.native
+                .as_ref()
+                .and_then(|n| n.binaries.get(t))
+                .map(|p| (t, p))
+        }) else {
             let problem = no_build(target.unwrap_or("Android"));
             rows.push(row(m.id.clone(), title, Some(problem)));
             continue;
@@ -176,7 +181,8 @@ pub(super) fn scan(
         let mut r = row(m.id.clone(), title.clone(), None);
         r.native = Some(NativePage::default());
         rows.push(r);
-        let name = horizon_mods::Manifest::of_bundle(&path).map_or_else(|_| m.id.clone(), |c| c.name);
+        let name = horizon_mod_package::Manifest::of_bundle(&path)
+            .map_or_else(|_| m.id.clone(), |c| c.name);
         mods.push(Prebuilt {
             id: m.id.clone(),
             name,
@@ -236,11 +242,16 @@ impl Game<'_> {
         self.open_prebuilt_mods();
     }
     /// Opens the mods that are on and not open yet.
+    #[allow(unsafe_code)]
     fn open_prebuilt_mods(&mut self) {
         let home = Self::options_path().with_file_name(mod_list::DIR);
         for i in 0..self.prebuilt.mods.len() {
             let m = &self.prebuilt.mods[i];
-            if m.loaded.is_some() || m.failed || m.sdk || !self.native_on(&m.id) {
+            if m.loaded.is_some()
+                || m.failed
+                || m.sdk
+                || self.settings.mods.disabled.contains(&m.id)
+            {
                 continue;
             }
             // A prebuilt SDK mod (mod ABI 4): driven by `sdk_mods.rs`.
@@ -299,19 +310,12 @@ impl Game<'_> {
             }
         }
     }
-    /// The entity culling in effect: the player's own setting, else a mod's.
-    pub(super) fn entity_culling_mode(&self) -> EntityCullingMode {
-        match self.settings.horizon.entity_culling {
-            EntityCullingMode::Off => self.prebuilt.asked.entity_culling.unwrap_or(EntityCullingMode::Off),
-            mode => mode,
-        }
-    }
     fn prebuilt_state(&self) -> State {
         let player = self.native_player();
         let aim = player.is_some().then(|| self.prebuilt_far_aim()).flatten();
         State {
             in_world: player.is_some(),
-            playing: self.native_playing(),
+            playing: self.playing(),
             x: player.as_ref().map_or(0.0, |p| p.x),
             y: player.as_ref().map_or(0.0, |p| p.y),
             z: player.as_ref().map_or(0.0, |p| p.z),
@@ -416,7 +420,7 @@ impl Game<'_> {
         for lines in boxes.into_iter().filter(|l| !l.is_empty()) {
             let w = lines
                 .iter()
-                .map(|(t, _)| self.native_text_width(t))
+                .map(|(t, _)| self.native_text_width(batch, t))
                 .fold(0.0, f32::max)
                 + 4.0;
             let h = lines.len() as f32 * 10.0 + 2.0;
@@ -436,28 +440,33 @@ mod tests {
     use std::io::Write;
 
     fn bundle(dir: &Path, id: &str, lib: Option<&[u8]>) {
-        let mut manifest = serde_json::json!({
-            "schema": 1, "id": id, "version": "0.1.0", "game": "26.3",
-            "horizon": "a".repeat(40), "mixins": "b".repeat(40),
-        });
         let inner = format!("bin/aarch64-linux-android/lib{id}.so");
-        if lib.is_some() {
-            manifest["binaries"] = serde_json::json!({ "aarch64-linux-android": inner });
-        }
-        let mixin = format!(
-            "[mod]\nid = \"{id}\"\nversion = \"0.1.0\"\n[compatibility]\nhorizon_revision = \"{}\"\n",
-            "a".repeat(40)
+        let binaries = if lib.is_some() {
+            format!("binaries = {{ 'aarch64-linux-android' = '{inner}' }}\n")
+        } else {
+            String::new()
+        };
+        let manifest = format!(
+            "id = '{id}'\nname = '{id}'\nversion = '0.1.0'\napi = '0.2'\ncapabilities = ['registries']\n[native]\ngame = '26.3'\nhorizon = '{}'\nmixins = '{}'\n{binaries}",
+            "a".repeat(40),
+            "b".repeat(40)
         );
         let file = std::fs::File::create(dir.join(format!("{id}.hnmod"))).unwrap();
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default();
-        zip.start_file("horizon-native.json", options).unwrap();
-        zip.write_all(manifest.to_string().as_bytes()).unwrap();
-        zip.start_file(format!("mixins/{id}/horizon-mixin.toml"), options)
-            .unwrap();
-        zip.write_all(mixin.as_bytes()).unwrap();
+        for (name, bytes) in [
+            ("horizon-mod.toml", manifest.as_bytes().as_slice()),
+            (
+                "Cargo.toml",
+                b"[package]\nname = 'fixture'\nversion = '0.1.0'\n".as_slice(),
+            ),
+            ("src/lib.rs", b"fn hook() {}\n".as_slice()),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
         if let Some(lib) = lib {
-            zip.start_file(inner, options).unwrap();
+            zip.start_file(&inner, options).unwrap();
             zip.write_all(lib).unwrap();
         }
         zip.finish().unwrap();

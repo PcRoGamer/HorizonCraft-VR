@@ -164,7 +164,7 @@ fn carry_step(
     p.old_position = p.position;
     p.fall_distance = 0.0;
     p.velocity = delta;
-    world.move_self(delta)?;
+    world.move_self(&mut horizon_world::move_gate::MoveGate::new(), delta)?;
     world.player.fall_distance = 0.0;
     // (no longer swimming, stood up: carried through the air)
     world.player.swimming = false;

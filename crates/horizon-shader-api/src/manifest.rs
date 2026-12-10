@@ -1833,3 +1833,43 @@ impl OptionKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(frame: &str) -> String {
+        format!(
+            "schema = 1\nid = \"test_pack\"\nname = \"Test\"\nversion = \"1\"\napi = \"0.2\"\n{frame}\n[material]\nfile = \"material.wgsl\"\n"
+        )
+    }
+
+    #[test]
+    fn frame_fog_pack_parses_and_defaults_to_engine() {
+        // Live registry packs (lumina, vanilla_horizon, ...) declare this.
+        let m = Manifest::parse(&pack("[frame]\nfog = \"pack\"")).unwrap();
+        assert_eq!(m.frame_fog, FrameFog::Pack);
+        let m = Manifest::parse(&pack("")).unwrap();
+        assert_eq!(m.frame_fog, FrameFog::Engine);
+        let m = Manifest::parse(&pack("[frame]\nfog = \"engine\"\nblend = \"linear\"")).unwrap();
+        assert_eq!(m.frame_fog, FrameFog::Engine);
+        assert_eq!(m.blend, Blend::Linear);
+        assert!(Manifest::parse(&pack("[frame]\nfog = \"bogus\"")).is_err());
+    }
+
+    #[test]
+    fn sky_moon_and_frame_primaries_parse() {
+        let text = "schema = 1\nid = \"test_pack\"\nname = \"Test\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [frame]\nblend = \"linear\"\nprimaries = \"bt2020\"\n\
+                    [sky]\nfile = \"sky.wgsl\"\nmoon = false\n";
+        let m = Manifest::parse(text).unwrap();
+        assert_eq!(m.primaries, Primaries::Bt2020);
+        assert_eq!(m.primaries.luminance(), [0.2627, 0.6780, 0.0593]);
+        assert_eq!(m.sky.unwrap().moon, Some(false));
+        // bt2020 without linear blend, and moon off the sky stage, refuse.
+        assert!(Manifest::parse(&pack("[frame]\nprimaries = \"bt2020\"")).is_err());
+        let on_material = pack("").replace("[material]", "[material]\nmoon = false");
+        assert!(Manifest::parse(&on_material).is_err());
+        assert_eq!(Primaries::Bt709.luminance(), [0.2126, 0.7152, 0.0722]);
+    }
+}

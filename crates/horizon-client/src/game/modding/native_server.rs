@@ -1015,27 +1015,6 @@ impl Game<'_> {
     ) -> bool {
         if !abilities.fly_speed.is_finite() || !abilities.walk_speed.is_finite() {
             return false;
-    /// An SDK mod's world command: as `native_run_command`, but also in a
-    /// world nobody else has joined (`lan` unset), where the console runs too.
-    pub(super) fn sdk_run_command(&mut self, line: &str) -> bool {
-        if self.lan_acting.is_some() {
-            return false;
-        }
-        let base = self.server_source();
-        let server = execute::Source {
-            dimension: Dim::Overworld,
-            silent: true,
-            ..base
-        };
-        let outer = self.command_source.replace(server);
-        let filter = std::mem::replace(&mut self.native_command_filter, true);
-        let result = self.as_console(|game| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| game.run_command(line)))
-        });
-        self.native_command_filter = filter;
-        self.command_source = outer;
-        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    }
         }
         let stored = PlayerAbilities {
             invulnerable: abilities.invulnerable,
@@ -1063,6 +1042,28 @@ impl Game<'_> {
             }
             stored_here = true;
         }) && stored_here
+    }
+
+    /// An SDK mod's world command: as `native_run_command`, but also in a
+    /// world nobody else has joined (`lan` unset), where the console runs too.
+    pub(super) fn sdk_run_command(&mut self, line: &str) -> bool {
+        if self.lan_acting.is_some() {
+            return false;
+        }
+        let base = self.server_source();
+        let server = execute::Source {
+            dimension: Dim::Overworld,
+            silent: true,
+            ..base
+        };
+        let outer = self.command_source.replace(server);
+        let filter = std::mem::replace(&mut self.native_command_filter, true);
+        let result = self.as_console(|game| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| game.run_command(line)))
+        });
+        self.native_command_filter = filter;
+        self.command_source = outer;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     /// `Player.isCreative`; Paper `HumanEntity#getGameMode`.

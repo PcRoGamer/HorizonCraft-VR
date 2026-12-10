@@ -84,7 +84,7 @@ fn pack_files(world_tables: &Option<WorldTables>) -> horizon_world::loot::PackOv
 include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
 #[cfg(target_os = "android")]
 mod android_ime;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "windows"))]
 mod android_input;
 mod local_skin;
 mod prebuilt_mods;
@@ -120,6 +120,32 @@ pub static ANDROID_BACKGROUND: std::sync::atomic::AtomicBool =
 #[cfg(target_os = "android")]
 pub fn finish_activity() {
     android_ime::quit();
+}
+
+/// VR: a held item with a blade or head that strikes: swords, tools, the trident and mace.
+fn vr_is_tool(name: &str) -> bool {
+    ["_sword", "_pickaxe", "_axe", "_shovel", "_hoe", "_spear"].iter().any(|t| name.ends_with(t))
+        || matches!(name, "minecraft:trident" | "minecraft:mace")
+}
+
+/// VR: a boat's turn this tick (degrees), for the player's view to follow frame by frame
+/// (`android_input::xr_look`); false off VR, where it turns at once.
+fn vr_defer_boat_turn(degrees: f32) -> bool {
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    return android_input::defer_boat_turn(degrees);
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    {
+        let _ = degrees;
+        false
+    }
+}
+
+/// VR is on (the headset shows the game).
+fn vr_active() -> bool {
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    return horizon_xr::active();
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    false
 }
 mod host;
 mod native_hooks;

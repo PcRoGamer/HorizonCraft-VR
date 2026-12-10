@@ -9,11 +9,10 @@
 //! Ported from Stink-O/orbital-laser v0.5.10 (MIT, Copyright (c) 2026 Stink-O), native/mixins/orbital/glue.rs: the
 //! Stink-O/horizon fork's game/mods.rs host, made generic over any number of mods behind the C boundary.
 use super::Game;
-use super::native_claimed_items::{NativeHeldItem, NativeHit, NativeModEvent};
-use super::native_hooks::NativeShake;
-use super::native_world_columns::NativeColumnBlocks;
-use super::native_world_edit::{NativeBlockEdit, NativeBlockRun, NativeHeightmap};
-use crate::mod_api::NativeScreenView;
+use super::api_values::{TryIntoApi, TryIntoEngine};
+use super::native_claimed_items::{HeldItemSlot, ModEvent};
+use super::native_hooks::Shake as ApiShake;
+use mod_api::ScreenView;
 use horizon_client::block_sprites::{BlockSprites, FaceSprite, Lookup, SpriteRef};
 use horizon_client::mesher::TintSource;
 use horizon_client::text::{self, Text};
@@ -90,6 +89,7 @@ struct Columns {
 }
 
 /// Opens `lib` as an SDK mod: `Ok(false)` when it isn't one (a plain ABI mod).
+#[allow(unsafe_code)]
 pub(super) fn open(id: &str, name: &str, title: &str, lib: &std::path::Path) -> Result<bool, String> {
     if MODS.with(|m| m.borrow().iter().any(|m| m.id == id)) {
         return Ok(true);
@@ -149,6 +149,7 @@ fn face(f: &FaceSprite) -> atlas::Face {
             Some(TintSource::DryFoliage) => atlas::Tint::DryFoliage,
             Some(TintSource::Water) => atlas::Tint::Water,
             Some(TintSource::Fixed(c)) => atlas::Tint::Fixed(c),
+            Some(_) => atlas::Tint::None,
         },
         translucent: f.translucent,
     }
@@ -163,17 +164,19 @@ fn block_faces(b: BlockSprites) -> atlas::BlockFaces {
 
 // ---- calling a mod ----------------------------------------------------------------------------------------------
 
-fn held(h: NativeHeldItem) -> input::HeldItem {
-    input::HeldItem { id: h.id, count: h.count, slot: h.slot, custom_name: h.custom_name, custom_data: h.custom_data }
+fn held(h: HeldItemSlot) -> input::HeldItem {
+    let id = mod_api::__private::item_key_id(h.id).unwrap_or_default().to_owned();
+    input::HeldItem { id, count: h.count, slot: h.slot, custom_name: h.custom_name, custom_data: h.custom_data }
 }
-fn hit(h: NativeHit) -> world::Hit {
-    world::Hit { block_x: h.block_x, block_y: h.block_y, block_z: h.block_z, x: h.x, y: h.y, z: h.z, block: h.block }
+fn hit(h: mod_api::Hit) -> world::Hit {
+    let block = mod_api::__private::block_key_id(h.block).unwrap_or_default().to_owned();
+    world::Hit { block_x: h.block_x, block_y: h.block_y, block_z: h.block_z, x: h.x, y: h.y, z: h.z, block }
 }
 
 /// The middle of the GUI, in GUI pixels: the origin of `ui.show` and `ui.cursor`.
 fn gui_centre(game: &Game<'_>) -> [f32; 2] {
     let size = game.renderer.as_ref().map_or([1, 1], |r| [r.config.width, r.config.height]);
-    let b = horizon_client::hud::HudBatch::new(size);
+    let b = horizon_client::hud::HudBatch::new(size, game.settings.gui_scale_inputs());
     [b.width / 2.0, b.height / 2.0]
 }
 
@@ -190,16 +193,16 @@ fn snapshot(game: &mut Game<'_>) -> host::Snapshot {
             dimension: p.dimension.to_owned(),
         }),
         clock: game
-            .native_clock()
+            .clock()
             .map(|c| g::Clock { game_time: c.game_time.max(0) as u64, day_time: c.day_time.max(0) as u64 }),
-        held: game.native_held().map(|(id, count, _)| input::HeldItem {
-            id,
-            count,
+        held: game.held().map(|s| input::HeldItem {
+            id: s.item.to_string(),
+            count: s.count,
             slot: game.selected as u32,
             custom_name: None,
             custom_data: None,
         }),
-        view_hit: game.native_view_hit().map(|(d, h)| (d, hit(h))),
+        view_hit: game.view_hit().map(|(d, h)| (d, hit(h))),
         carried: horizon_client::sdk_carry::carried(),
         flying: game.player.as_ref().is_some_and(|p| p.flying || p.spectator),
     }
@@ -211,17 +214,18 @@ fn call(game: &mut Game<'_>, id: &str, call: Call) -> Option<Reply> {
     let frame = matches!(call, Call::Frame(_));
     let snap = (!frame).then(|| snapshot(game));
     let events: Vec<input::Event> = if frame { Vec::new() } else { game
-        .native_poll(id)
+        .poll(id)
         .into_iter()
-        .map(|e| match e {
-            NativeModEvent::UseStart(item, ticks) => input::Event::UseStart(input::ItemUse { item: held(item), ticks }),
-            NativeModEvent::UseStop(item, ticks) => input::Event::UseStop(input::ItemUse { item: held(item), ticks }),
+        .filter_map(|e| match e {
+            ModEvent::UseStart(item, ticks) => Some(input::Event::UseStart(input::ItemUse { item: held(item), ticks })),
+            ModEvent::UseStop(item, ticks) => Some(input::Event::UseStop(input::ItemUse { item: held(item), ticks })),
+            _ => None,
         })
         .collect() };
-    let shown = game.native_mod_screen() == Some(id);
+    let shown = game.mod_screen() == Some(id);
     let cursor = shown.then(|| {
         let [cx, cy] = gui_centre(game);
-        let [x, y] = game.native_cursor();
+        let [x, y] = game.cursor();
         ui::Point { x: x - cx, y: y - cy }
     });
     let (lib, req) = with_mod(id, |m| {
@@ -242,12 +246,13 @@ fn call(game: &mut Game<'_>, id: &str, call: Call) -> Option<Reply> {
     })?;
     // the game's resources, for the mod's atlas lookups in this call
     let split = game.renderer.as_ref().map_or(u32::MAX, |r| r.sprite_split());
-    let version = game.native_block_sprites_version();
+    let version = game.block_sprites_version();
     let context = game.pack.context.clone();
+    let layer_names = game.pack.layer_names.clone();
     let lookup = move |kind: u32, names: &[u8]| -> Vec<u8> {
         let names: Vec<String> = postcard::from_bytes(names).unwrap_or_default();
         let names = &names[..names.len().min(4096)];
-        let l = Lookup::new(&context, split);
+        let l = Lookup::new(&context, split, &layer_names);
         if kind == 0 {
             let out: Vec<Option<atlas::BlockFaces>> = names.iter().map(|n| l.block(n).map(block_faces)).collect();
             postcard::to_allocvec(&out).unwrap_or_default()
@@ -304,7 +309,7 @@ fn call(game: &mut Game<'_>, id: &str, call: Call) -> Option<Reply> {
 
 /// Starts mod `id` once: whether it runs.
 fn running(game: &mut Game<'_>, id: &str) -> bool {
-    if !game.native_window() || !game.native_on(id) {
+    if !game.native_window() || !game.on(id) {
         return false;
     }
     let Some((started, name)) = with_mod(id, |m| (m.started, m.name.clone())) else {
@@ -370,19 +375,19 @@ fn show_output(game: &mut Game<'_>, id: &str, reply: &Reply) {
             }
             host::Output::Push { velocity } => {
                 if !horizon_client::sdk_carry::push(velocity) {
-                    game.native_push_player(velocity);
+                    game.push_player(velocity);
                 }
             }
             host::Output::Carry { delta, turn } => horizon_client::sdk_carry::ask(delta, turn),
             host::Output::Screen { open: false } => {
-                game.native_mod_screen_close(id);
+                game.mod_screen_close(id);
                 with_mod(id, |m| m.client.screen_open = false);
             }
             host::Output::Screen { open: true } => {}
         }
     }
     if reply.screen.is_some() {
-        let open = if out_opened { game.native_mod_screen_open(id) } else { game.native_mod_screen() == Some(id) };
+        let open = if out_opened { game.mod_screen_open(id) } else { game.mod_screen() == Some(id) };
         if open {
             with_mod(id, |m| m.client.screen_open = true);
         } else {
@@ -398,8 +403,8 @@ fn show_output(game: &mut Game<'_>, id: &str, reply: &Reply) {
     }
     let (fly, claims) = with_mod(id, |m| (m.flying_speed, m.claims.clone())).unwrap_or_default();
     sync_flying_speed(game, id, fly);
-    game.native_claim_items(id, &claims);
-    let day_time = game.native_clock().map_or(0, |c| c.day_time.max(0) as u64);
+    game.claim_items(id, &claims);
+    let day_time = game.clock().map_or(0, |c| c.day_time.max(0) as u64);
     let pass = with_mod(id, |m| match (&m.post, m.params) {
         (Some((source, version)), Some(params)) => Some(horizon_client_render::sdk_post::Pass {
             source: source.clone(),
@@ -448,14 +453,47 @@ fn heightmap(h: world::Heightmap) -> u8 {
         world::Heightmap::OceanFloor => 4,
     }
 }
-fn heightmap_of(h: u8) -> Option<NativeHeightmap> {
+fn heightmap_of(h: u8) -> Option<mod_api::Heightmap> {
     Some(match h {
-        1 => NativeHeightmap::WorldSurface,
-        2 => NativeHeightmap::MotionBlocking,
-        3 => NativeHeightmap::MotionBlockingNoLeaves,
-        4 => NativeHeightmap::OceanFloor,
+        1 => mod_api::Heightmap::WorldSurface,
+        2 => mod_api::Heightmap::MotionBlocking,
+        3 => mod_api::Heightmap::MotionBlockingNoLeaves,
+        4 => mod_api::Heightmap::OceanFloor,
         _ => return None,
     })
+}
+
+/// A filter string from an SDK mod (`minecraft:stone[...]` or `#minecraft:beds[...]`) as the
+/// typed predicate `edit_blocks` takes.
+fn sdk_filter(game: &Game<'_>, text: &str) -> Option<mod_api::StatePredicate> {
+    struct Tags;
+    impl mod_api::Tags for Tags {}
+    let (tag, text) = match text.strip_prefix('#') {
+        Some(t) => (true, t),
+        None => (false, text),
+    };
+    let (name, props) = match text.split_once('[') {
+        Some((n, p)) => (n, p.strip_suffix(']')?),
+        None => (text, ""),
+    };
+    let constraints: Vec<mod_api::StateConstraint> = if props.is_empty() {
+        Vec::new()
+    } else {
+        props
+            .split(',')
+            .map(|kv| kv.split_once('=').map(|(k, v)| mod_api::StateConstraint::new(k.trim(), v.trim())))
+            .collect::<Option<Vec<_>>>()?
+    };
+    let metadata = super::api_values::block_metadata_table().ok()?;
+    let name = name.trim();
+    if tag {
+        let id = mod_api::Identifier::parse(name).ok()?;
+        let key = mod_api::__private::tag_key(&id)?;
+        mod_api::StatePredicate::tag(metadata, &Tags, key, &constraints).ok()
+    } else {
+        let key = game.block_state_id(name)?.try_into_api().ok()?.block();
+        mod_api::StatePredicate::block(metadata, key, &constraints).ok()
+    }
 }
 
 // ---- the wire between the halves ----------------------------------------------------------------------------------
@@ -629,9 +667,9 @@ fn flush_work(game: &mut Game<'_>, id: &str) {
             return;
         };
         let (bytes, taken, waiting) = batch;
-        if let Err(e) = game.native_net_send_to_server(&channel, &bytes) {
+        if let Err(e) = game.send_payload_to_server(&mod_api::PayloadId(channel.clone()), mod_api::PayloadBytes(bytes.clone())) {
             if waiting > 512 {
-                log::debug!("[mod {id}] world work waiting: {e}");
+                log::debug!("[mod {id}] world work waiting: {e:?}");
             }
             return;
         }
@@ -747,7 +785,7 @@ struct Server {
 /// The `net_from_client` hook: a player's request for an SDK mod, kept for the tick of their level.
 pub(super) fn from_client(game: &mut Game<'_>, player: u128, channel: &str, data: &[u8]) {
     let Some((id, WORK)) = channel.split_once(':') else { return };
-    if game.native_window() || !game.native_on(id) {
+    if game.native_window() || !game.on(id) {
         return;
     }
     SERVER.with(|s| s.borrow_mut().work.entry((id.to_owned(), player)).or_default().push_back(data.to_vec()));
@@ -771,13 +809,18 @@ pub(super) fn level_tick(game: &mut Game<'_>, dimension: &str) {
         return;
     }
     let players = game.native_server_players();
-    let mine: Vec<(u128, u8)> =
-        players.iter().filter(|p| p.dimension == dimension).map(|p| (p.uuid, p.permission)).collect();
+    let mine: Vec<(u128, u8)> = players
+        .iter()
+        .filter_map(|p| {
+            (game.player_dimension_key(*p)? == super::Dim::from_id(dimension).key())
+                .then(|| (p.uuid(), game.player_permission_level(*p).unwrap_or(0)))
+        })
+        .collect();
     let keys: Vec<(String, u128)> = SERVER.with(|s| s.borrow().work.keys().cloned().collect());
     for (id, player) in keys {
         let Some(&(_, permission)) = mine.iter().find(|(p, _)| *p == player) else { continue };
         let work = SERVER.with(|s| s.borrow_mut().work.remove(&(id.clone(), player))).unwrap_or_default();
-        if !game.native_on(&id) {
+        if !game.on(&id) {
             continue;
         }
         // (what a client sends is its own input, run as the console: only for a player at the console's level)
@@ -811,7 +854,12 @@ pub(super) fn level_tick(game: &mut Game<'_>, dimension: &str) {
             if m.len() > 30_000 {
                 continue;
             }
-            if game.native_net_send_to_player(key.1, &channel, &m).is_err() {
+            let sent = game
+                .native_server_players()
+                .into_iter()
+                .find(|p| p.uuid() == key.1)
+                .map(|p| game.player_send_payload(p, &mod_api::PayloadId(channel.clone()), mod_api::PayloadBytes(m.clone())));
+            if !matches!(sent, Some(Ok(_))) {
                 SERVER.with(|s| s.borrow_mut().answers.entry(key.clone()).or_default().push_front(m));
                 break;
             }
@@ -846,17 +894,26 @@ fn serve(game: &mut Game<'_>, id: &str, player: u128, dimension: &str, request: 
                 let surface = heightmap_of(r.u8()?);
                 let block = r.u32()?;
                 let only = r.i32()?;
-                runs.push(NativeBlockRun { x, z, y, height, surface, block, only: u32::try_from(only).ok() });
+                runs.push(mod_api::BlockRun { x, z, y, height, surface, block, only: u32::try_from(only).ok() });
             }
-            if let Err(e) = game.native_edit_blocks(dimension, &NativeBlockEdit { palette, filters, runs }) {
-                log::warn!("[mod {id}] edit-blocks left out: {e}");
+            let palette: Option<Vec<mod_api::BlockState>> =
+                palette.iter().map(|name| game.block_state_id(name)?.try_into_api().ok()).collect();
+            let filters: Option<Vec<mod_api::StatePredicate>> =
+                filters.iter().map(|f| sdk_filter(game, f)).collect();
+            match (palette, filters) {
+                (Some(palette), Some(filters)) => {
+                    if let Err(e) = game.edit_blocks(dimension, &mod_api::BlockEdit { palette, filters, runs }) {
+                        log::warn!("[mod {id}] edit-blocks left out: {e}");
+                    }
+                }
+                _ => log::warn!("[mod {id}] edit-blocks left out: a palette entry or filter doesn't read"),
             }
         }
         2 => {
             let (tag, h, offset, total) = (r.u32()?, r.u8()?, r.u32()?, r.u32()?);
             let columns = r.columns()?;
             let heights = game
-                .native_surface_heights(dimension, &columns, heightmap_of(h)?)
+                .surface_heights(dimension, &columns, heightmap_of(h)?)
                 .unwrap_or_else(|_| vec![None; columns.len()]);
             if heights.is_empty() {
                 let mut w = Writer::new(10);
@@ -884,14 +941,24 @@ fn serve(game: &mut Game<'_>, id: &str, player: u128, dimension: &str, request: 
             let columns = r.columns()?;
             let span = (below + above) as usize;
             let read = game
-                .native_read_columns(dimension, &columns, heightmap_of(h)?, (below, above))
-                .unwrap_or_else(|_| NativeColumnBlocks {
+                .read_columns(dimension, &columns, heightmap_of(h)?, (below, above))
+                .unwrap_or_else(|_| mod_api::ColumnBlocks {
                     bases: vec![None; columns.len()],
                     blocks: vec![0; columns.len() * span],
                     tints: vec![0; columns.len() * 3],
-                    ..NativeColumnBlocks::default()
+                    ..mod_api::ColumnBlocks::default()
                 });
-            let palette_bytes: usize = read.palette.iter().map(|p| p.len() + 4).sum();
+            let palette: Vec<String> = read
+                .palette
+                .iter()
+                .map(|s| {
+                    s.try_into_engine(&())
+                        .ok()
+                        .and_then(|id| game.block_state_string(id))
+                        .unwrap_or_default()
+                })
+                .collect();
+            let palette_bytes: usize = palette.iter().map(|p| p.len() + 4).sum();
             let per = ((MESSAGE.saturating_sub(palette_bytes + 32)) / (5 + 2 * span + 12)).max(1);
             let starts: Vec<usize> = if columns.is_empty() { vec![0] } else { (0..columns.len()).step_by(per).collect() };
             for start in starts {
@@ -901,7 +968,7 @@ fn serve(game: &mut Game<'_>, id: &str, player: u128, dimension: &str, request: 
                 w.u32(offset + start as u32);
                 w.u32(total);
                 w.u32(span as u32);
-                w.strs(&read.palette);
+                w.strs(&palette);
                 w.u32((end - start) as u32);
                 for i in start..end {
                     let base = read.bases.get(i).copied().flatten();
@@ -919,7 +986,15 @@ fn serve(game: &mut Game<'_>, id: &str, player: u128, dimension: &str, request: 
         }
         4 => {
             let speed = r.f32()?;
-            game.native_set_flying_speed(player, speed.is_finite().then_some(speed));
+            let speed = speed.is_finite().then_some(speed);
+            if let Some(player_ref) =
+                game.native_server_players().into_iter().find(|p| p.uuid() == player)
+            {
+                if let Some(mut abilities) = game.player_abilities(player_ref) {
+                    abilities.fly_speed = speed.unwrap_or(0.05);
+                    game.player_set_abilities(player_ref, abilities);
+                }
+            }
         }
         _ => return None,
     }
@@ -986,7 +1061,7 @@ fn shake_noise(x: f32) -> f32 {
 
 impl Game<'_> {
     /// `native_camera_shake`: the SDK mods' shake.
-    pub(super) fn sdk_camera_shake(&self, partial: f32, shake: &mut NativeShake) {
+    pub(super) fn sdk_camera_shake(&self, partial: f32, shake: &mut ApiShake) {
         if !self.native_window() {
             return;
         }
@@ -999,16 +1074,34 @@ impl Game<'_> {
     }
 
     /// `native_mods`: each SDK mod's row on Options > Mods, with its keys.
-    pub(super) fn sdk_mods(&mut self, mods: &mut Vec<crate::mod_api::NativeMod>) {
+    pub(super) fn sdk_mods(&mut self, mods: &mut Vec<horizon_client::mod_list::Installed>) {
         for id in ids() {
             self.sdk_running(&id);
             let Some((title, keys)) = with_mod(&id, |m| {
-                (m.title.clone(), m.keys.iter().map(|k| [k.name.clone(), k.label.clone(), k.key.clone()]).collect())
+                (m.title.clone(), m.keys.iter().map(|k| [k.name.clone(), k.label.clone(), k.key.clone()]).collect::<Vec<[String; 3]>>())
             }) else {
                 continue;
             };
             mods.retain(|m| m.id != id);
-            mods.push(crate::mod_api::NativeMod { id, title, description: String::new(), keys });
+            let mappings = keys
+                .into_iter()
+                .map(|[name, label, key]| horizon_client::mod_list::KeyMapping {
+                    id: name,
+                    label,
+                    key,
+                    modifiers: 0,
+                    context: horizon_client::mod_list::KeyConflictContext::Universal,
+                    category: String::new(),
+                })
+                .collect();
+            mods.push(horizon_client::mod_list::Installed {
+                id,
+                title,
+                description: String::new(),
+                problem: None,
+                dev: false,
+                native: Some(horizon_client::mod_list::NativePage { mappings, settings: Vec::new() }),
+            });
         }
     }
 
@@ -1027,7 +1120,7 @@ impl Game<'_> {
             }
             let keys = with_mod(&id, |m| m.keys.clone()).unwrap_or_default();
             for k in keys {
-                if self.native_mod_key(&id, &k.name, &k.key) == key {
+                if self.settings.mods.binding(&id, &k.name, (&k.key, 0)).0 == key {
                     let event = if pressed { input::Event::KeyDown(k.name) } else { input::Event::KeyUp(k.name) };
                     with_mod(&id, |m| m.pending.events.push(event));
                 }
@@ -1073,7 +1166,7 @@ impl Game<'_> {
         }
         for id in ids() {
             let on = with_mod(&id, |m| m.started == Some(true) && m.registration.frame).unwrap_or(false);
-            if on && self.native_on(&id) {
+            if on && self.on(&id) {
                 call(self, &id, Call::Frame(elapsed.as_secs_f32()));
             }
         }
@@ -1131,16 +1224,16 @@ impl Game<'_> {
         }
     }
 
-    fn sdk_screen_of(&self, screen: &NativeScreenView<'_>) -> Option<String> {
+    fn sdk_screen_of(&self, screen: &ScreenView<'_>) -> Option<String> {
         if screen.id != "mod" {
             return None;
         }
-        let shown = self.native_mod_screen()?;
-        ids().into_iter().find(|id| id == shown)
+        let shown = self.mod_screen()?;
+        ids().into_iter().find(|id| id.as_str() == shown)
     }
 
     /// `native_screen_render_post`: an SDK mod's screen, from its centre.
-    pub(super) fn sdk_screen_render_post(&self, batch: &mut horizon_client::hud::HudBatch, screen: &NativeScreenView<'_>) {
+    pub(super) fn sdk_screen_render_post(&self, batch: &mut horizon_client::hud::HudBatch, screen: &ScreenView<'_>) {
         let Some(id) = self.sdk_screen_of(screen) else { return };
         let Some(Some(draws)) = with_mod(&id, |m| m.screen.clone()) else { return };
         let (cx, cy) = (batch.width / 2.0, batch.height / 2.0);
@@ -1152,8 +1245,8 @@ impl Game<'_> {
                 }
                 ui::Draw::Quad(_) => {}
                 ui::Draw::Sprite((name, r, _)) => {
-                    let [w, h] = self.native_sprite_size(name).unwrap_or([r.w, r.h]);
-                    self.native_sprite(batch, name, [0.0, 0.0, w, h], [cx + r.x, cy + r.y, r.w, r.h]);
+                    let [w, h] = self.gui_sprite_pixels(name).unwrap_or([r.w, r.h]);
+                    self.native_sprite(batch, name, [0.0, 0.0, w, h], [cx + r.x, cy + r.y, r.w, r.h], None);
                 }
                 ui::Draw::Item((item, model, at, scale)) => {
                     let at = [cx + at.x, cy + at.y];
@@ -1164,7 +1257,7 @@ impl Game<'_> {
                     }
                 }
                 ui::Draw::Text((t, at, c, centred)) => {
-                    let x = if *centred { cx + at.x - (self.native_text_width(t) / 2.0).floor() } else { cx + at.x };
+                    let x = if *centred { cx + at.x - (self.native_text_width(batch, t) / 2.0).floor() } else { cx + at.x };
                     self.native_text(batch, t, [x, cy + at.y], *c, true);
                 }
             }
@@ -1172,7 +1265,7 @@ impl Game<'_> {
     }
 
     /// `native_screen_mouse_button_pressed_pre`: a click on an SDK mod's screen.
-    pub(super) fn sdk_screen_click(&self, screen: &NativeScreenView<'_>, button: i32, canceled: &mut bool) {
+    pub(super) fn sdk_screen_click(&self, screen: &ScreenView<'_>, button: i32, canceled: &mut bool) {
         let Some(id) = self.sdk_screen_of(screen) else { return };
         if !(0..=2).contains(&button) {
             return;
@@ -1185,7 +1278,7 @@ impl Game<'_> {
     }
 
     /// `native_screen_key_pressed_pre`: a key on an SDK mod's screen that types no text; Escape stays the game's.
-    pub(super) fn sdk_screen_key(&self, screen: &NativeScreenView<'_>, key: &str, canceled: &mut bool) {
+    pub(super) fn sdk_screen_key(&self, screen: &ScreenView<'_>, key: &str, canceled: &mut bool) {
         let Some(id) = self.sdk_screen_of(screen) else { return };
         if key == "key.keyboard.escape" {
             return;
@@ -1199,18 +1292,18 @@ impl Game<'_> {
     }
 
     /// `native_screen_char_typed_pre`: a character typed on an SDK mod's screen.
-    pub(super) fn sdk_screen_char(&self, screen: &NativeScreenView<'_>, c: char, canceled: &mut bool) {
+    pub(super) fn sdk_screen_char(&self, screen: &ScreenView<'_>, c: char, canceled: &mut bool) {
         let Some(id) = self.sdk_screen_of(screen) else { return };
         with_mod(&id, |m| m.pending.typed.push(input::Typed::Text(c.to_string())));
         *canceled = true;
     }
 
     /// `native_register_commands`: the SDK mods' commands in the server's tree (the window's `native_command` runs them).
-    pub(super) fn sdk_register_commands(&mut self, commands: &mut Vec<crate::mod_api::NativeCommand>) {
+    pub(super) fn sdk_register_commands(&mut self, commands: &mut Vec<mod_api::Command>) {
         let names = COMMANDS.lock().map(|c| c.clone()).unwrap_or_default();
         for (id, name) in names {
-            if self.native_on(&id) {
-                commands.push(crate::mod_api::NativeCommand::op(&format!("{name} [args:text]"), CONSOLE_LEVEL));
+            if self.on(&id) {
+                commands.push(mod_api::Command::op(&format!("{name} [args:text]"), CONSOLE_LEVEL));
             }
         }
     }

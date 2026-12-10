@@ -218,6 +218,7 @@ impl Stars {
         uploads: &mut super::upload::Uploads,
         encoder: &mut wgpu::CommandEncoder,
         clip_from_sky: Mat4,
+        eyes: Option<[Mat4; 2]>,
         brightness: f32,
         globals: &super::Globals,
         pin_to_far: bool,

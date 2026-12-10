@@ -39,10 +39,19 @@ fn culling_with_views(setting: EntityCullingMode, world_views: bool) -> EntityCu
 }
 
 impl Game<'_> {
-    /// `settings.horizon.entity_culling` for this frame (`culling_with_views`).
+    /// `settings.horizon.entity_culling` for this frame (`culling_with_views`), or a
+    /// prebuilt mod's asked culling while the setting is off.
     pub(super) fn entity_culling_mode(&self) -> EntityCullingMode {
         let views = self.view_frustum.is_some_and(|f| f.has_views());
-        culling_with_views(self.settings.horizon.entity_culling, views)
+        let setting = match self.settings.horizon.entity_culling {
+            EntityCullingMode::Off => self
+                .prebuilt
+                .asked
+                .entity_culling
+                .unwrap_or(EntityCullingMode::Off),
+            mode => mode,
+        };
+        culling_with_views(setting, views)
     }
 
     pub(super) fn prepare_entity_culling(&mut self, camera: glam::DVec3) {

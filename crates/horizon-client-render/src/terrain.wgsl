@@ -46,6 +46,11 @@ struct Globals {
     // mirrored (its screen runs right to left), else 1; y the clip-space depth its clip plane's
     // entities come forward (`fs_entity_clipped`), 0 without one; z 1 with a clip plane.
     world_view: vec4<f32>,
+    // VR's single-pass stereo (gfx/stereo.rs): each eye's view_proj, inverse_view and
+    // lens (x the aspect, y tan(fov/2), misc.z and misc.w's), both the one view's otherwise.
+    stereo_view_proj: array<mat4x4<f32>, 2>,
+    stereo_inverse_view: array<mat4x4<f32>, 2>,
+    stereo_lens: array<vec4<f32>, 2>,
 }
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var sprites: texture_2d_array<f32>;
@@ -176,9 +181,13 @@ fn rotated_grid(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>,
     return sum * 0.25;
 }
 // Distant terrain tiles (lod/mesh.rs) count their UVs in blocks past 1: each block takes the
-// sprite again, as separate faces would under the clamped sampler. Sprite UVs in [0, 1] stay.
+// sprite again, as separate faces would under the clamped sampler. Sprite UVs in [0, 1] stay,
+// and so do those a hair past 1: a face's edge interpolates (or, with MSAA, extrapolates) its UV
+// a little over 1, and wrapping it there drew the sprite's top row along the bottom edge of
+// every block, a thin line where a grass or snowy grass block sits on dirt.
+// (The slack is 1/256 of a block.)
 fn tile_uv(uv: vec2<f32>) -> vec2<f32> {
-    return uv - max(ceil(uv) - 1.0, vec2(0.0));
+    return uv - max(ceil(uv - 0.00390625) - 1.0, vec2(0.0));
 }
 fn sprite(tiled: vec2<f32>, layer: u32) -> vec4<f32> {
     // The gradients come from the unwrapped UV, so the mip level holds across block seams.
@@ -702,6 +711,13 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     if globals.colored_count.x > 0u {
         out.color = vec4(min(out.color.rgb + color.rgb * native_colored_light(pos), vec3(1.0)), out.color.a);
     }
+    if vr_look() {
+        // Torch light a little warmer where it outshines the sky's.
+        let torch = smoothstep(0.3, 1.0, (block / 16.0) * (16.0 / 15.0))
+            * (1.0 - (f32(light.x) / 16.0) * globals.hdr_light.x);
+        out.color = vec4(out.color.rgb * mix(vec3(1.0), vec3(1.10, 0.97, 0.82), max(torch, 0.0)),
+            out.color.a);
+    }
     out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
     out.height = pos.y;
     let eye = pos - globals.view_origin.xyz;
@@ -718,14 +734,52 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     }
     return out;
 }
+// The VR look (gfx.rs `vr_look`, the launcher's "VR shader"): only in the headset. Cheap
+// per-pixel touches and no moved vertices: SpaceWarp's made-up frames have no motion for
+// those (waving leaves would smear).
+fn vr_look() -> bool {
+    return globals.emissive_count.y != 0u;
+}
+// Water, among the translucent faces: its still or flowing sprite (gfx.rs's lane, mesher.rs
+// `WATER_LAYERS`).
+fn vr_is_water(layer: u32) -> bool {
+    let w = globals.emissive_count.z;
+    return (w & 0x8000u) != 0u && (layer == (w & 0x7fffu) || layer == (w >> 16u));
+}
+// Water's top: the sky's colour reflected at grazing angles (Fresnel) and soft moving
+// highlights. The waves' periods divide 16 blocks, so they meet across sections and tiles.
+fn vr_water(in: TerrainOut, color: vec4<f32>) -> vec4<f32> {
+    // PI, declared past the section shader packs copy (gfx/native_material.rs).
+    const TAU_HALF: f32 = 3.14159265;
+    let n = normalize(cross(dpdy(in.local), dpdx(in.local)));
+    if abs(n.y) < 0.9 {
+        return color;
+    }
+    let cos_view = clamp(abs(in.height) / max(in.spherical, 0.001), 0.0, 1.0);
+    let fresnel = pow(1.0 - cos_view, 4.0);
+    // A day is time.x 0..1: 300 waves a day, one every 4 seconds, whole at the wrap.
+    let phase = fract(globals.time.x * 300.0) * 2.0 * TAU_HALF;
+    let p = in.local.xz;
+    let wave = sin(p.x * TAU_HALF * 0.5 + phase) + sin(p.y * TAU_HALF * 0.375 - phase * 0.8)
+        + sin((p.x + p.y) * TAU_HALF * 0.25 + phase * 1.3);
+    let glint = smoothstep(1.7, 2.7, wave);
+    let lit = max(in.color.r, max(in.color.g, in.color.b));
+    var rgb = mix(color.rgb, globals.sky_color.rgb * lit, fresnel * 0.7);
+    rgb += vec3(glint * 0.22 * lit);
+    return vec4(rgb, mix(color.a, 1.0, fresnel * 0.6));
+}
 fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
     if d <= start { return 0.0; }
     if d >= end { return 1.0; }
     return (d - start) / (end - start);
 }
 fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
-    let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
+    var f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
+    if vr_look() {
+        // Softer: it comes in gently and closes smoothly.
+        f = smoothstep(0.0, 1.0, f);
+    }
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
 }
 @fragment fn fs_solid(wire: TerrainWire) -> @location(0) vec4<f32> {
@@ -795,6 +849,57 @@ fn solid_uncut(in: TerrainOut) -> SolidUncut {
     // terrain.fsh: the fade-in mixes toward the fog colour.
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     return SolidUncut(texel, color, du, dv);
+}
+// VR's MSAA (4 samples): `fs_solid` with the cut-out tested at each sample's place, so the
+// edges drawn inside grass, leaves and flowers are smoothed as the blocks' own edges (one
+// test at the pixel's middle gives each pixel all or none of them, and the edges crawl as
+// the head moves). The colour is worked out once, from a kept sample's texel.
+struct CoverageOut {
+    @location(0) color: vec4<f32>,
+    @builtin(sample_mask) mask: u32,
+};
+@fragment fn fs_solid_coverage(in: TerrainOut) -> CoverageOut {
+    let dx = dpdx(in.local);
+    let dy = dpdy(in.local);
+    if HDR_LIGHTING && globals.hdr_light.z != 0.0 {
+        hdr_normal = normalize(cross(dy, dx));
+    }
+    if faded(in.fade, in.local, dx, dy) { discard; }
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
+    let layer = in.layer & 0x7fffu;
+    var out: CoverageOut;
+    // Quads with no cut-out (bit 15, `opaque_quad`): one look, every sample, as `fs_solid`.
+    if (in.layer & 0x8000u) != 0u {
+        let t = sprite_at(in.uv, layer, du, dv);
+        let c = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, t.a * in.color.a), t * in.color,
+            in.visibility);
+        out.color = solid_finish_at(in, t, c, du, dv);
+        out.mask = 0xffffffffu;
+        return out;
+    }
+    // Vulkan's standard 4-sample places, from the pixel's middle.
+    let places = array<vec2<f32>, 4>(
+        vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(-0.375, 0.125), vec2(0.125, 0.375));
+    var mask = 0u;
+    var texel = vec4<f32>(0.0);
+    var kept = false;
+    for (var k = 0u; k < 4u; k++) {
+        let t = sprite_at(in.uv + du * places[k].x + dv * places[k].y, layer, du, dv);
+        if t.a * in.color.a >= 0.5 {
+            mask |= 1u << k;
+            if !kept {
+                texel = t;
+                kept = true;
+            }
+        }
+    }
+    if mask == 0u { discard; }
+    var color = texel * in.color;
+    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    out.color = solid_finish_at(in, texel, color, du, dv);
+    out.mask = mask;
+    return out;
 }
 // The rest of a solid pixel's colour once it is kept: emission and fog.
 fn solid_finish(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<f32>,
@@ -867,6 +972,9 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
     let in = from_wire(wire);
     let texel = sprite(in.uv, in.layer & 0x7fffu);
     var color = texel * in.color;
+    if vr_look() && vr_is_water(in.layer & 0x7fffu) {
+        color = vr_water(in, color);
+    }
     color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
     if color.a < 0.01 { discard; }
     let finished = apply_fog(color, in.spherical, in.cylindrical);
@@ -1071,6 +1179,13 @@ fn sky_along_ray_base(d: vec3<f32>) -> vec3<f32> {
     let dist = disc_distance(d, 16.0);
     if dist.x >= 0.0 {
         color = sky_fog(globals.sky_color.rgb, dist);
+    }
+    // The VR look: at sunrise and sunset a warm glow along the horizon, strongest toward
+    // the sun.
+    if globals.emissive_count.y != 0u && globals.sunrise.a > 0.0 {
+        let low = 1.0 - clamp(abs(d.y) * 3.0, 0.0, 1.0);
+        let toward = max(dot(normalize(d.xz + vec2(1e-5)), normalize(globals.sun.xz + vec2(1e-5))), 0.0);
+        color = mix(color, globals.sunrise.rgb, low * low * (0.35 + 0.65 * toward) * globals.sunrise.a);
     }
     return color;
 }

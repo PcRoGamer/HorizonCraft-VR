@@ -116,3 +116,8 @@ naga = { version = "30.0.1", features = ["wgsl-in", "hlsl-out", "glsl-out", "msl
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Independently calibrate CPU timer delivery for live sampling assertions.
 horizon-threads = { path = "../horizon-threads", features = ["sampling-test-support"] }
+
+[target.'cfg(any(target_os = "android", target_os = "windows"))'.dependencies]
+# VR: the device opened through OpenXR, one view per eye (crates/horizon-xr) —
+# on Quest, and on Windows through Virtual Desktop (VDXR) / SteamVR.
+horizon-xr = { path = "../horizon-xr" }

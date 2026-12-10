@@ -414,8 +414,14 @@ impl Game<'_> {
         // A registered input source drives in the pad modules' place: they read no pad and act on
         // nothing, as when controllers are off, so a pad's events can't disagree with what the
         // source answers.
-        let touch_only = !self.settings.controller.enabled && self.input_source.is_none();
-        let off = !touch_only && (!self.settings.controller.enabled || self.input_source.is_some());
+        // VR has no touch controls: the Touch controllers are the pad, whatever the setting.
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let vr = horizon_xr::active();
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
+        let vr = false;
+        let touch_only = !self.settings.controller.enabled && self.input_source.is_none() && !vr;
+        let off = !touch_only
+            && (self.input_source.is_some() || (!self.settings.controller.enabled && !vr));
         if off
             || (touch_only && self.pad.injected == PadState::default() && self.pad.taps.is_empty())
         {
@@ -443,7 +449,12 @@ impl Game<'_> {
             // held again after it.
             _ if self.scripted_run() => PadState::default(),
             Some(state) => state,
-            None => self.pad.read(),
+            None => {
+                let pad = self.pad.read();
+                #[cfg(target_os = "windows")]
+                let pad = crate::game::android_input::merge_xr_pad(pad);
+                pad
+            }
             }
         };
         // A Nintendo pad going by its letters is read that way: its own, or the one

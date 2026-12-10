@@ -321,6 +321,15 @@ pub fn outline_width(width: u32) -> f32 {
     2.5f32.max(width as f32 / 1920.0 * 2.5)
 }
 
+/// The VR look (terrain.wgsl `vr_look`): a warmer torch light, water with light ripples
+/// and the sky's reflection, a sunrise glow along the horizon and softer fog. Only in the
+/// headset, on with `HORIZON_XR_SHADER=1` (horizon-vr.txt `shader=1`, the launcher's "VR
+/// shader").
+fn vr_look() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_XR_SHADER").as_deref() == Ok("1"))
+}
+
 /// ScreenSize, stroke width and ProjectionType.PERSPECTIVE layering.
 pub fn outline_params(width: u32, height: u32) -> [f32; 4] {
     [
@@ -688,6 +697,9 @@ mod mod_celestial;
 pub mod mod_pipelines;
 pub mod native_entity;
 mod native_executor;
+mod xr_panel;
+mod stereo;
+mod space_warp;
 mod native_material;
 mod native_pack;
 mod native_pack_async;
@@ -920,6 +932,11 @@ struct Globals {
     /// A mod's world view's own (`world_views::ViewCamera`), zero outside one: x -1 when it is
     /// mirrored, else 1; y the clip-space depth its entities come forward; z 1 with a clip plane.
     world_view: [f32; 4],
+    /// VR's single-pass stereo (`stereo`): each eye's `view_proj`, `inverse_view` and lens
+    /// (aspect, tan(fov/2)); the one view's in both otherwise.
+    stereo_view_proj: [[[f32; 4]; 4]; 2],
+    stereo_inverse_view: [[[f32; 4]; 4]; 2],
+    stereo_lens: [[f32; 4]; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1318,6 +1335,7 @@ impl ShrinkGate {
         left == COMPACT_BUDGET && self.0.is_none_or(|at| now >= at)
     }
 }
+#[derive(Clone)]
 pub struct Frame<'a> {
     pub camera: DVec3,
     pub yaw: f32,
@@ -1742,6 +1760,37 @@ pub struct Renderer {
     frame_export: Option<frame_export::Readbacks>,
     /// Submissions still on the GPU that no swapchain paces (offscreen, or presented without
     /// VSync to a swapchain long enough for the compositor): at most two frames run ahead.
+    /// VR: the eye being drawn (and the view culling covers both eyes with), set by
+    /// `render_xr` around each eye's frame.
+    xr_view: Option<ViewSet>,
+    /// VR: the share of the render distance the terrain is drawn to (`xr_follow_budget`),
+    /// 1 unless the frames run over the headset's time (a glide high over a wide view).
+    xr_reach: f32,
+    /// Frames until `xr_reach` may move again.
+    xr_reach_wait: u32,
+    /// VR: the lens of the eye being drawn (tangents left, right, up, down), for the
+    /// title panorama.
+    xr_eye_fov: Option<[f32; 4]>,
+    /// VR: when the left eye was last saved for the developer (`render_xr`).
+    xr_snapshot: Option<Instant>,
+    /// VR: the eyes are drawn without the HUD, which goes to its own panel.
+    xr_hud_skip: bool,
+    /// VR: the HUD's panel image, the frame's size.
+    xr_hud: Option<wgpu::Texture>,
+    /// VR: the pass that draws the open menu's panel into the eyes (`xr_panel`).
+    xr_panel: Option<xr_panel::XrPanel>,
+    /// VR's single-pass stereo (`stereo`): both eyes' views of this frame, set by
+    /// `render_xr` around its eyes; the eye being drawn (0 left, 1 right); whether the left
+    /// eye's frame drew MSAA's part for both; whether the last world pass took stereo.
+    xr_eyes: Option<[View; 2]>,
+    xr_eye: usize,
+    /// VR's Application SpaceWarp, the renderer's side (`space_warp`), and the eye's world
+    /// depth after its frame, which it reads.
+    space_warp: Option<space_warp::SpaceWarp>,
+    xr_depth: Option<wgpu::TextureView>,
+    stereo_drawn: bool,
+    stereo_used: bool,
+    /// Offscreen submissions still on the GPU: at most two frames run ahead.
     in_flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
     /// Splitscreen: the caller waits for the GPU once every player has submitted
     /// (`wait_in_flight`), so one player's work overlaps the GPU drawing another's.
@@ -2290,6 +2339,8 @@ pub struct Renderer {
     pub drawn_sections: usize,
     pub section_draws: usize,
     pub section_draw_calls: usize,
+    /// The section draws' indices at the last frame (VR's report: the vertex load).
+    pub section_indices: u64,
     /// `draw_frame`'s frames past its early returns, and the one whose statistics are shown.
     frame_serial: u64,
     stats_frame: u64,
@@ -2346,11 +2397,50 @@ fn requested_split() -> Option<u32> {
 /// Fast Opaque Pass on Android (`Renderer::set_opaque_split`).
 static ANDROID_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Solid terrain in two passes (`Renderer::opaque_split`).
+/// VR's multisampling (`HORIZON_XR_MSAA`, on unless "0"/"off"): the samples of the world
+/// pass's sky, solid terrain and entities, resolved into the world target. 1 = off.
+static MSAA_SAMPLES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub(crate) fn msaa_samples() -> u32 {
+    MSAA_SAMPLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The samples for this renderer: 4 in VR where the frame and depth formats take them.
+fn pick_msaa(adapter: &wgpu::Adapter, frame_format: wgpu::TextureFormat) -> u32 {
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    let vr = horizon_xr::active() || fake_xr_fov().is_some();
+    // The desktop's stand-in headset (`HORIZON_FAKE_XR`) too, to check VR drawing.
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    let vr = fake_xr_fov().is_some();
+    let wanted = !matches!(
+        std::env::var("HORIZON_XR_MSAA").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    );
+    let color = adapter.get_texture_format_features(frame_format);
+    let depth = adapter.get_texture_format_features(wgpu::TextureFormat::Depth32Float);
+    let ok = color.flags.sample_count_supported(4)
+        && color
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+        && depth.flags.sample_count_supported(4);
+    let samples = if vr && wanted && ok { 4 } else { 1 };
+    if vr {
+        log::info!("Horizon VR: MSAA {samples}x (wanted {wanted}, supported {ok})");
+    }
+    samples
+}
+
 fn split_solid_on(backend: wgpu::Backend, no_gpu_culling: bool) -> bool {
     backend == wgpu::Backend::Metal
-        || (cfg!(target_os = "android")
+        || ((cfg!(target_os = "android") || android_paths())
             && no_gpu_culling
             && ANDROID_SPLIT.load(std::sync::atomic::Ordering::Relaxed))
+}
+/// `HORIZON_ANDROID_PATHS` (development): the desktop takes Android's terrain paths
+/// (grouped meshes, Fast Opaque Pass) to check them without a device.
+fn android_paths() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HORIZON_ANDROID_PATHS").is_some())
 }
 fn adapter_requested_split(info: &wgpu::AdapterInfo, asked: Option<u32>, n: u32) -> Option<u32> {
     // Metal can fail on big mipmapped arrays (#8471): 512 layers each, more only for n > 8 x 512.
@@ -2889,6 +2979,10 @@ impl Renderer {
         display: output::DisplayReading,
     ) -> Result<Self> {
         shader_loop_proofs();
+        // VR: frames go to the headset's eyes, never to the window, also when the renderer
+        // is rebuilt on the same device (resource reloads).
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let offscreen = offscreen || horizon_xr::active();
         let Opened {
             instance,
             surface,
@@ -2997,13 +3091,24 @@ impl Renderer {
             } else {
                 Vec::new()
             };
+            // VR: the frame is an eye's image, which the eyes' copy pass samples.
+            #[cfg(any(target_os = "android", target_os = "windows"))]
+            let xr_eyes = horizon_xr::eye_size();
+            #[cfg(not(any(target_os = "android", target_os = "windows")))]
+            let xr_eyes: Option<[u32; 2]> = None;
+            let [width, height] = xr_eyes.unwrap_or([size.width, size.height]);
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::COPY_DST,
+                    | wgpu::TextureUsages::COPY_DST
+                    | if xr_eyes.is_some() {
+                        wgpu::TextureUsages::TEXTURE_BINDING
+                    } else {
+                        wgpu::TextureUsages::empty()
+                    },
                 format,
-                width: size.width.clamp(1, max_side),
-                height: size.height.clamp(1, max_side),
+                width: width.clamp(1, max_side),
+                height: height.clamp(1, max_side),
                 present_mode: wgpu::PresentMode::Immediate,
                 desired_maximum_frame_latency: 2,
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
@@ -4872,6 +4977,7 @@ impl Renderer {
                 || flat::is_adreno_dx12(&info)
                 || info.backend == wgpu::Backend::Metal
                 || std::env::var("HORIZON_FLAT_DRAWS").as_deref() == Ok("1")
+                || xr_flat_draws()
             {
                 0
             } else if flat::for_vanilla(&info) {
@@ -5140,6 +5246,20 @@ impl Renderer {
             spare_surface: std::sync::Mutex::new(None),
             offscreen,
             frame_export: None,
+            xr_view: None,
+            xr_reach: 1.0,
+            xr_reach_wait: 0,
+            xr_eye_fov: None,
+            xr_snapshot: None,
+            xr_hud_skip: false,
+            xr_hud: None,
+            xr_panel: None,
+            xr_eyes: None,
+            xr_eye: 0,
+            space_warp: None,
+            xr_depth: None,
+            stereo_drawn: false,
+            stereo_used: false,
             in_flight: std::collections::VecDeque::new(),
             paced_elsewhere: false,
             first_frame: if previous.is_none() {
@@ -5439,6 +5559,7 @@ impl Renderer {
             drawn_sections: 0,
             section_draws: 0,
             section_draw_calls: 0,
+            section_indices: 0,
             frame_serial: 0,
             stats_frame: 0,
             gui_only: false,
@@ -5896,6 +6017,9 @@ impl Renderer {
         if self.frame_export.is_some() {
             return;
         }
+        // VR: frames are the eyes' size whatever the window does.
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let [width, height] = horizon_xr::eye_size().unwrap_or([width, height]);
         let max = self.device.limits().max_texture_dimension_2d;
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
@@ -5950,7 +6074,7 @@ impl Renderer {
         ANDROID_SPLIT.store(on, std::sync::atomic::Ordering::Relaxed);
     }
     fn split_solid(&self) -> bool {
-        split_solid_on(self.info.backend, self.gpu_culling.is_none())
+        split_solid_on(self.info.backend, self.gpu_culling.is_none()) && !xr_whole_sections()
     }
     /// Switches leaving out solid quads facing away, for A/B checks.
     pub fn set_section_sides(&mut self, on: bool) {
@@ -6010,6 +6134,10 @@ impl Renderer {
     /// sections' other walk marks (`SectionGpu::listed`) and the cave-culling
     /// graph's bits (`occlusion::Reach`), which are the same either way.
     pub fn set_gpu_culling(&mut self, on: bool) -> Result<()> {
+        // VR: the pass drew no terrain from the eyes' views (the CPU's walk does).
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let on = on && !horizon_xr::active();
+        let on = on && fake_xr_fov().is_none();
         if !on {
             if self.gpu_culling.take().is_some() {
                 forget_records(&mut self.sections, self.layout.sections());
@@ -7401,6 +7529,11 @@ impl Renderer {
         self.world_post.set_sharpness(&self.device, sharpness);
         let taa = taa && self.world_post.supports_taa();
         self.world_post.scale = scale.clamp(0.25, 2.0);
+        // VR: FXAA always, over each eye: the edges of far blocks (snow layers, steps) are
+        // thinner than a pixel and shimmer as the head moves. Not with MSAA, which smooths
+        // those edges itself: FXAA over it only softened the textures.
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        let antialias = antialias || (horizon_xr::active() && msaa_samples() == 1);
         self.world_post.antialias = antialias && !taa;
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
@@ -8296,6 +8429,9 @@ impl Renderer {
     }
     /// The views `render` draws `frame` from.
     pub fn views(&self, frame: &Frame) -> ViewSet {
+        if let Some(views) = self.xr_view {
+            return views;
+        }
         ViewSet::single(self.screen_view(
             frame.fov_degrees,
             frame.yaw,
@@ -8574,6 +8710,320 @@ impl Renderer {
     }
     #[horizon_mod_api_macros::replaceable]
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        if horizon_xr::active() {
+            return self.render_xr(frame);
+        }
+        if let Some(fov) = fake_xr_fov() {
+            return self.render_fake_xr(frame, fov);
+        }
+        self.render_screen(frame)
+    }
+    /// `HORIZON_FAKE_XR` (development): the frame drawn as a headset's left eye would
+    /// be, from the camera's yaw and pitch, so VR drawing can be checked on a desktop.
+    fn render_fake_xr(&mut self, frame: &Frame, fov: [f32; 4]) -> Result<bool> {
+        let rotation = glam::Quat::from_rotation_y(std::f32::consts::PI - frame.yaw.to_radians())
+            * glam::Quat::from_rotation_x(-frame.pitch.to_radians());
+        let far = frame.depth_far;
+        let cull = eye_view(rotation, Vec3::ZERO, fov.map(|t| t * 1.15), far);
+        // Both eyes, the left first, as `render_xr` draws them: the frame shows the left.
+        let right_fov = [-fov[1], -fov[0], fov[2], fov[3]];
+        let mut drawn = Ok(false);
+        let eyes = [(-0.032, fov), (0.032, right_fov)]
+            .map(|(x, lens)| eye_view(rotation, rotation * Vec3::new(x, 0.0, 0.0), lens, far));
+        let one_eye = std::env::var_os("HORIZON_FAKE_XR_ONE_EYE").is_some();
+        self.xr_eyes = (!one_eye).then_some(eyes);
+        self.stereo_drawn = false;
+        for (i, view) in eyes.into_iter().enumerate() {
+            self.xr_eye = i;
+            self.xr_view = Some(ViewSet::with_cull(view, cull));
+            drawn = self.render_screen(frame);
+            // HORIZON_FAKE_XR_LEFT (checks): the frame shows the left eye, drawn as with both.
+            if one_eye || std::env::var_os("HORIZON_FAKE_XR_LEFT").is_some() {
+                break;
+            }
+        }
+        self.xr_view = None;
+        self.xr_eyes = None;
+        self.xr_eye = 0;
+        drawn
+    }
+    /// VR: waits for the headset's frame, draws `frame` once per eye and hands each
+    /// eye's image to the headset. A frame the headset skips still takes in its uploads.
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    fn render_xr(&mut self, frame: &Frame) -> Result<bool> {
+        let Some(xr) = horizon_xr::begin_frame() else {
+            let suspended = std::mem::replace(&mut self.suspended, true);
+            let result = self.render_screen(frame);
+            self.suspended = suspended;
+            return result.map(|_| false);
+        };
+        // The arms were built on the last frame's controller poses: onto this frame's.
+        let caught_up;
+        let moved_frame;
+        let frame = match horizon_xr::hand_catch_up() {
+            Some((spans, moves)) if !frame.hand.is_empty() => {
+                caught_up = xr_hands_caught_up(frame.hand, &spans, moves);
+                moved_frame = Frame { hand: &caught_up, ..frame.clone() };
+                &moved_frame
+            }
+            _ => frame,
+        };
+        let [width, height] = xr.size;
+        if [self.config.width, self.config.height] != [width, height] {
+            self.resize(width, height);
+        }
+        let far = frame.depth_far;
+        let cull = xr_cull_view(&xr.eyes, far);
+        // Each section in one draw (`xr_whole_sections`): the GPU drops the faces turned
+        // away itself, cheaper than thousands of draws per eye.
+        self.sides_on = !xr_whole_sections();
+        // The headset shows the frames, not the window: a window Android hid (the
+        // immersive activity has none on screen) does not stop them.
+        let suspended = std::mem::replace(&mut self.suspended, false);
+        // A menu, the title screen or a loading screen goes to a panel fixed in the room,
+        // with the world (or the title panorama) around it; in play the HUD rides before
+        // the eyes.
+        let panel = if frame.title || horizon_xr::menu_open() {
+            horizon_xr::Panel::Room
+        } else {
+            horizon_xr::Panel::Head
+        };
+        self.xr_hud_skip = true;
+        let mut drawn = Ok(false);
+        // Application SpaceWarp (`space_warp`): this frame's moving things matched to the
+        // last drawn frame's, in play only (menus and the title go at the full rate).
+        let warp_rig = horizon_xr::space_warp_rig();
+        if self.space_warp.is_none()
+            && let Some(format) = horizon_xr::space_warp_depth_format()
+        {
+            self.space_warp = Some(space_warp::SpaceWarp::new(&self.device, format));
+        }
+        let warp_play = panel == horizon_xr::Panel::Head && !frame.title;
+        let teleport = match self.space_warp.as_mut() {
+            Some(warp) if warp_play => {
+                warp.track(frame.entities, frame.entity_motion, frame.hand, frame.camera)
+            }
+            Some(warp) => {
+                warp.reset();
+                false
+            }
+            None => false,
+        };
+        // Both eyes' views, for the single-pass stereo (`stereo`) the left eye draws.
+        self.xr_eyes = Some([xr_eye_view(&xr.eyes[0], far), xr_eye_view(&xr.eyes[1], far)]);
+        self.stereo_drawn = false;
+        for (i, eye) in xr.eyes.iter().enumerate() {
+            self.xr_eye = i;
+            self.xr_view = Some(ViewSet::with_cull(xr_eye_view(eye, far), cull));
+            self.xr_eye_fov = Some(eye.fov);
+            if i == 0 {
+                self.xr_dev_snapshot();
+            }
+            drawn = self.render_screen(frame);
+            horizon_xr::note_draw(match &drawn {
+                Ok(true) => "drawn",
+                Ok(false) => "not drawn",
+                Err(_) => "failed",
+            });
+            if !matches!(drawn, Ok(true)) {
+                break;
+            }
+            if warp_play
+                && let (Some(warp), Some(rig), Some(depth)) =
+                    (self.space_warp.as_mut(), warp_rig, self.xr_depth.clone())
+                && let Some((motion, warp_depth)) = horizon_xr::space_warp_acquire(i)
+            {
+                let view_proj = xr_eye_view(eye, far).view_proj(Mat4::IDENTITY);
+                warp.fill(&self.device, &self.queue, i, &depth, view_proj, rig, &motion, &warp_depth);
+                // Reversed Z: depth 0 at the far plane, 1 at the near one.
+                horizon_xr::space_warp_release(i, true, (far, NEAR_PLANE), teleport);
+            }
+            match &self.offscreen {
+                Some(target) => horizon_xr::submit_eye(i, &self.queue, target),
+                None => horizon_xr::note_draw("no offscreen target"),
+            }
+        }
+        self.xr_hud_skip = false;
+        self.xr_eye_fov = None;
+        self.xr_eyes = None;
+        self.xr_eye = 0;
+        if matches!(drawn, Ok(true)) {
+            self.xr_draw_hud(frame, panel);
+        }
+        self.suspended = suspended;
+        self.xr_view = None;
+        horizon_xr::note_renderer(|| {
+            format!(
+                "sections resident {}, drawn {}, draws {}, draw calls {}, indices {}k, culled {:?}, GPU \
+                 culling {}, MSAA {}, stereo {}, size {}x{}; slowest passes (ms per eye, World \
+                 for both with stereo) {}",
+                self.resident_sections(),
+                self.drawn_sections,
+                self.section_draws,
+                self.section_draw_calls,
+                self.section_indices / 1000,
+                self.culled_sections(),
+                self.gpu_culling(),
+                self.msaa_samples(),
+                self.stereo_used,
+                self.config.width,
+                self.config.height,
+                {
+                    let mut passes = self.own_pass_times();
+                    passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    passes
+                        .iter()
+                        .take(8)
+                        .map(|(name, ms)| format!("{name} {ms:.2}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            )
+        });
+        // Both eyes' GPU time, for the headset's frame pacing.
+        // With stereo the World pass runs once for both eyes, the rest once per eye.
+        let passes = self.own_pass_times();
+        let eye_ms: f32 = passes.iter().map(|(_, ms)| ms).sum();
+        let once: f32 = passes
+            .iter()
+            .filter(|(name, _)| self.stereo_used && name == "World")
+            .map(|(_, ms)| ms)
+            .sum();
+        if eye_ms > 0.0 {
+            horizon_xr::note_gpu_ms(eye_ms * 2.0 - once);
+            self.xr_follow_budget(eye_ms * 2.0 - once);
+        }
+        horizon_xr::end_frame(&self.queue);
+        drawn
+    }
+    /// `xr_reach` while a VR frame is drawn, else 1 (the desktop, the flat screens).
+    fn xr_reach_now(&self) -> f32 {
+        if self.xr_view.is_some() || self.xr_eyes.is_some() { self.xr_reach } else { 1.0 }
+    }
+    /// VR: draws the terrain nearer while a frame's GPU time (`frame_ms`, both eyes) runs over
+    /// the headset's frame (half the rate with SpaceWarp), and back out once it has room.
+    /// The times are medians over recent frames, so a step waits for them to follow.
+    /// `HORIZON_XR_REACH=0` keeps the whole distance.
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    fn xr_follow_budget(&mut self, frame_ms: f32) {
+        // Off unless `HORIZON_XR_REACH=1`: on the Quest 3 the terrain and fog closing in
+        // while gliding looked worse than 1.0's few dropped frames.
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("HORIZON_XR_REACH").as_deref() != Ok("1")) {
+            self.xr_reach = 1.0;
+            return;
+        }
+        if self.xr_reach_wait > 0 {
+            self.xr_reach_wait -= 1;
+            return;
+        }
+        let rate = if horizon_xr::space_warp_size().is_some() { 36.0 } else { 72.0 };
+        // Room left for the CPU's part and the compositor.
+        let target = 1000.0 / rate * 0.85;
+        let before = self.xr_reach;
+        if frame_ms > target {
+            self.xr_reach = (self.xr_reach - 0.06).max(0.55);
+            self.xr_reach_wait = 8;
+        } else if frame_ms < target * 0.8 {
+            self.xr_reach = (self.xr_reach + 0.02).min(1.0);
+            self.xr_reach_wait = 4;
+        }
+        if (self.xr_reach - before).abs() > 0.001 && (self.xr_reach == 0.55 || self.xr_reach == 1.0) {
+            log::info!("Horizon VR: terrain reach {:.0}% (frame {frame_ms:.1} ms of {target:.1})", self.xr_reach * 100.0);
+        }
+    }
+    /// Development builds that send their log (HORIZON_LOG_URL) also save what the left
+    /// eye (or the menu panel) shows now and then: there is no other way to look at it.
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    fn xr_dev_snapshot(&mut self) {
+        if option_env!("HORIZON_LOG_URL").is_none() || self.screenshot.is_some() {
+            return;
+        }
+        // `HORIZON_XR_EYE_SECS=<seconds>` (vr-env.txt) turns it on: reading the eye back
+        // stalls the frame, a drop every time (measured 2026-11-19: every 10 s, 66 → 52
+        // frames in those 2 s).
+        static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let Some(every) = *EVERY.get_or_init(|| {
+            std::env::var("HORIZON_XR_EYE_SECS").ok()?.trim().parse().ok().filter(|s| *s > 0)
+        }) else {
+            return;
+        };
+        let due = self
+            .xr_snapshot
+            .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(every));
+        if due && let Some(home) = std::env::var_os("HORIZON_HOME") {
+            self.xr_snapshot = Some(Instant::now());
+            self.screenshot = Some(ScreenshotRequest {
+                path: PathBuf::from(home).join("vr-eye.png"),
+                size: None,
+                scaled: false,
+                background: true,
+            });
+        }
+    }
+    /// VR: the frame's HUD alone, on a clear image, for its panel.
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    fn xr_draw_hud(&mut self, frame: &Frame, panel: horizon_xr::Panel) {
+        let size = [self.config.width, self.config.height];
+        let fits = self
+            .xr_hud
+            .as_ref()
+            .is_some_and(|t| [t.width(), t.height()] == size && t.format() == self.output.frame.format);
+        if !fits {
+            self.xr_hud = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Horizon VR HUD"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.output.frame.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }));
+        }
+        let Some(texture) = &self.xr_hud else {
+            return;
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Horizon VR HUD"),
+            });
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Horizon VR HUD clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        if let Some(depth) = &self.depth {
+            self.hud.draw_range(
+                &mut encoder,
+                &view,
+                None,
+                depth,
+                frame.hud,
+                size,
+                0..frame.hud.vertices.len() as u32,
+                None,
+            );
+        }
+        self.queue.submit([encoder.finish()]);
+        horizon_xr::submit_panel(panel, &self.queue, texture);
+    }
+    fn render_screen(&mut self, frame: &Frame) -> Result<bool> {
         crate::sdk_post::capture(frame);
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
@@ -8895,6 +9345,7 @@ impl Renderer {
         let fg = !frame.gui_only
             && self.frame_export.is_none()
             && self.frame_gen.on
+            && self.xr_view.is_none()
             && self.frame_gen.supported
             && !(self.frame_gen.paused || self.frame_gen.refused || self.frame_gen.no_room)
             // Without HDR, the frame is the surface's format, except a native pack's float
@@ -9173,7 +9624,12 @@ impl Renderer {
             frame.boss_darken,
         );
         let views = self.views(frame);
-        let pose = frame.bob * frame.spin;
+        // VR: the head moves the view; a bob or spin on top of it makes people sick.
+        let pose = if self.xr_view.is_some() {
+            Mat4::IDENTITY
+        } else {
+            frame.bob * frame.spin
+        };
         let view_proj = views.primary().view_proj(pose);
         laps.lap("r_acquire");
         // TAA runs where the world post pass does, and where it resolves a native pack's world.
@@ -9181,7 +9637,7 @@ impl Renderer {
             frame.title,
             self.pack_post.as_ref().is_some_and(|p| p.1.is_some()),
             self.executor,
-        );
+        ) && self.xr_view.is_none();
         let hdr_lighting = self.shader_pack_kind().is_none();
         if let Some(hdr) = &mut self.hdr {
             hdr.lighting = hdr_lighting && hdr.look;
@@ -9212,14 +9668,22 @@ impl Renderer {
         );
         let jittered = jitter * view_proj;
         if frame.title {
-            self.panorama.prepare(
-                &self.device,
-                &self.queue,
-                self.config.width,
-                self.config.height,
-                frame.yaw,
-                frame.pitch,
-            );
+            match (self.xr_view, self.xr_eye_fov) {
+                // VR: the cube around the head, through the eye's own lens.
+                (Some(views), Some(fov)) => self.panorama.prepare_matrix(
+                    &self.device,
+                    &self.queue,
+                    panorama::eye_matrix(views.primary().view, fov),
+                ),
+                _ => self.panorama.prepare(
+                    &self.device,
+                    &self.queue,
+                    self.config.width,
+                    self.config.height,
+                    frame.yaw,
+                    frame.pitch,
+                ),
+            }
         } else {
             self.panorama.release();
         }
@@ -9304,8 +9768,9 @@ impl Renderer {
             },
             emissive_count: [
                 frame.emissive_layers.len().min(crate::native_emissive::MAX) as u32,
-                0,
-                0,
+                // The VR look (terrain.wgsl `vr_look`) and the water sprites it ripples.
+                u32::from(self.xr_view.is_some() && vr_look()),
+                crate::mesher::WATER_LAYERS.load(std::sync::atomic::Ordering::Relaxed),
                 0,
             ],
             sunrise_fan: if frame.sky.sunrise_color[3] > 0.001
@@ -9332,6 +9797,18 @@ impl Renderer {
             hdr_settings,
             view_origin: [0.0; 4],
             world_view: [0.0; 4],
+            stereo_view_proj: match self.xr_eyes {
+                Some(eyes) => eyes.map(|e| e.view_proj(Mat4::IDENTITY).to_cols_array_2d()),
+                None => [jittered.to_cols_array_2d(); 2],
+            },
+            stereo_inverse_view: match self.xr_eyes {
+                Some(eyes) => eyes.map(|e| e.view.inverse().to_cols_array_2d()),
+                None => [view.inverse().to_cols_array_2d(); 2],
+            },
+            stereo_lens: match self.xr_eyes {
+                Some(eyes) => eyes.map(|e| [e.aspect, e.tan_half_fov, 0.0, 0.0]),
+                None => [[views.primary().aspect, views.primary().tan_half_fov, 0.0, 0.0]; 2],
+            },
         };
         self.uploads
             .buffer(&mut encoder, &self.globals, 0, bytemuck::bytes_of(&globals));
@@ -9592,6 +10069,17 @@ impl Renderer {
                 &mut visible,
             )
         });
+        // VR over its time: the terrain ends nearer, where the render distance's fog now ends.
+        let reach = self.xr_reach_now();
+        if reach < 1.0 {
+            let limit = (frame.detail_distance / 16.0) * reach;
+            let (cx, cz) = resident::camera_column(camera);
+            visible.retain(|v| {
+                let gap = |d: i32| (d.abs() - 1).max(0) as f32;
+                let (dx, dz) = (gap(v.key.0 - cx), gap(v.key.2 - cz));
+                dx * dx + dz * dz < limit * limit
+            });
+        }
         #[cfg(debug_assertions)]
         assert!(
             !gpu_frame || self.occlusion.generation() == graph_given,
@@ -11002,6 +11490,13 @@ impl Renderer {
                 &mut self.uploads,
                 &mut encoder,
                 jittered * native_pack::sky_turn(pack_tilt, frame.end_sky) * rotation,
+                self.xr_eyes.map(|eyes| {
+                    eyes.map(|e| {
+                        e.view_proj(Mat4::IDENTITY)
+                            * native_pack::sky_turn(pack_tilt, frame.end_sky)
+                            * rotation
+                    })
+                }),
                 brightness,
                 &globals,
                 defer_sky,
@@ -11335,6 +11830,10 @@ impl Renderer {
         // pass's counts come back, with the CPU's part of it: the sections the walk listed but
         // those whose solid quads the pass drew (it counts them), its draws and every call.
         let cpu = [listed - gpu_solid, section_draws, section_draw_calls];
+        self.section_indices = self.draws[..section_draws.min(self.draws.len())]
+            .iter()
+            .map(|d| u64::from(d[0]) * u64::from(d[1]))
+            .sum();
         if gpu_frame && let Some(gpu) = &mut self.gpu_culling {
             gpu.dispatch(&mut encoder, self.own_timing.as_mut());
         } else {
@@ -11353,6 +11852,8 @@ impl Renderer {
             || oit_on
             || native_render::needs().world_depth
             || fg;
+            // VR's arms and held items are behind what the world put nearer (`draw_overlay`).
+            || self.xr_view.is_some();
         // The pack's program reads the vertices this frame's draws bind.
         let pack_draws_terrain = pack_terrain && flat_frame == self.pack_terrain_flat;
         // The shadow camera's lists, drawn by the pack's shadow programs.
@@ -11394,10 +11895,21 @@ impl Renderer {
                 .as_ref()
                 .and_then(|p| p.1.as_ref())
                 .is_some_and(|p| p.has_weather());
+        let scaled = self.world_post.prepare(
+            &self.device,
+            [self.config.width, self.config.height],
+            // VR keeps the world's own target with or without FXAA: the hands and the menu's
+            // panel draw after it, over the eye's image.
+            pack_reads_world || fg || self.xr_view.is_some(),
+            pack_reads_world,
+        );
         let (world_view, world_depth) = match &scaled {
             Some((color, depth)) => (color, depth),
             None => (&view_target, self.depth.as_ref().expect(WINDOW_DEPTH)),
         };
+        if self.xr_view.is_some() {
+            self.xr_depth = Some(world_depth.clone());
+        }
         // GPU culling's occlusion test splits the world pass and shares `cull`'s Hi-Z pyramid.
         let gpu_occluding = gpu_frame && self.gpu_culling.as_ref().is_some_and(|g| g.occluding());
         if (culling || gpu_occluding)
@@ -13964,7 +14476,34 @@ impl Renderer {
         if let Some(hdr) = &self.hdr {
             hdr.begin_staged(&mut self.uploads, encoder, world);
         }
+        // VR: the open menu's panel in the world, before the arms, which then pass in front.
+        #[cfg(any(target_os = "android", target_os = "windows"))]
+        if let (Some(views), Some(panel)) = (self.xr_view, horizon_xr::menu_panel())
+            && self.xr_hud.is_some()
+        {
+            if self.xr_panel.as_ref().is_none_or(|p| p.format() != self.output.frame.format) {
+                self.xr_panel = Some(xr_panel::XrPanel::new(&self.device, self.output.frame.format));
+            }
+            if let (Some(pass), Some(image)) = (&self.xr_panel, &self.xr_hud) {
+                pass.draw(
+                    &self.device,
+                    &self.queue,
+                    encoder,
+                    view_target,
+                    image,
+                    views.primary().view_proj(Mat4::IDENTITY),
+                    panel,
+                );
+                horizon_xr::note_panel_in_eyes();
+            }
+        }
         if overlay.hand_quads > 0 {
+            // VR: the arms are in the world, on the controllers, so the world's depth hides
+            // what of them is behind a block (flat, the hand has its own depth, cleared).
+            let behind_world = self
+                .xr_view
+                .filter(|_| overlay.real && self.hdr.is_none() && !frame.title)
+                .and_then(|_| self.world_post.depth_at([self.config.width, self.config.height]).cloned());
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: view_target,
                 resolve_target: None,
@@ -14159,6 +14698,13 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.debug_line_buffer.slice(..));
             let first = overlay.first_crosshair;
             pass.draw(0..4, first..first + overlay.crosshair);
+        }
+        // VR: the HUD has a panel of its own (`render_xr`).
+        if self.xr_hud_skip {
+            if overlay.real {
+                self.own_timing = timing;
+            }
+            return readback;
         }
         let wants_blur = frame
             .menu_blur
@@ -14469,6 +15015,203 @@ pub(crate) fn world_projection(fov_degrees: f32, aspect: f32, far: f32) -> Mat4 
     Mat4::perspective_rh(fov_degrees.to_radians(), aspect, far, NEAR_PLANE)
 }
 
+/// `world_projection` for an off-centre lens given by the tangents of its edges (left
+/// and down negative): reversed Z, the near plane at depth 1 and `far` at 0.
+fn off_centre_projection([left, right, up, down]: [f32; 4], far: f32) -> Mat4 {
+    let depth = NEAR_PLANE / (far - NEAR_PLANE);
+    Mat4::from_cols(
+        glam::Vec4::new(2.0 / (right - left), 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, 2.0 / (up - down), 0.0, 0.0),
+        glam::Vec4::new(
+            (right + left) / (right - left),
+            (up + down) / (up - down),
+            depth,
+            -1.0,
+        ),
+        glam::Vec4::new(0.0, 0.0, depth * far, 0.0),
+    )
+}
+
+/// One eye of a headset: its rotation and offset from the camera, and its lens.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+/// VR: `hand` with each arm's span (`horizon_xr::hand_catch_up`) moved by its side's move
+/// (left, right), normals turned with it.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+fn xr_hands_caught_up(hand: &[Vertex], spans: &[(u32, u32, bool)], moves: [Option<Mat4>; 2]) -> Vec<Vertex> {
+    let mut out = hand.to_vec();
+    for &(start, end, left) in spans {
+        let Some(m) = moves[usize::from(!left)] else { continue };
+        let end = (end as usize).min(out.len());
+        let Some(span) = out.get_mut(start as usize..end) else { continue };
+        for v in span {
+            v.pos = m.transform_point3(Vec3::from(v.pos)).to_array();
+            let n = m.transform_vector3(Vec3::new(f32::from(v.normal[0]), f32::from(v.normal[1]), f32::from(v.normal[2])));
+            let n = n.round().clamp(Vec3::splat(-127.0), Vec3::splat(127.0));
+            v.normal = [n.x as i8, n.y as i8, n.z as i8, v.normal[3]];
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "android", target_os = "windows"))]
+fn xr_eye_view(eye: &horizon_xr::Eye, far: f32) -> View {
+    eye_view(eye.rotation, eye.offset, eye.fov, far)
+}
+
+/// A view from `offset` (camera-relative, world axes) turned by `rotation`, through the
+/// lens whose edges' tangents are `fov` (left, right, up, down).
+fn eye_view(rotation: glam::Quat, offset: Vec3, fov: [f32; 4], far: f32) -> View {
+    let [left, right, up, down] = fov;
+    View {
+        view: Mat4::from_quat(rotation.conjugate()) * Mat4::from_translation(-offset),
+        projection: off_centre_projection(fov, far),
+        aspect: (right - left) / (up - down),
+        tan_half_fov: (up - down) / 2.0,
+    }
+}
+
+/// VR: sections draw whole, in one pass and without splitting them by the sides facing
+/// the eye. Per-section draws are all the headset's GPU has (no multi-draw), and with two
+/// eyes the split's thousands of draws cost the Quest more than the faces it saves
+/// (measured again 2026-11-18: split 1570 draws, 3.0M indices, 15.4 ms per eye; whole
+/// 615 draws, 3.6M indices, 11.5 ms). `HORIZON_XR_SPLIT=1` brings the split back.
+fn xr_whole_sections() -> bool {
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    return horizon_xr::active() && std::env::var("HORIZON_XR_SPLIT").as_deref() != Ok("1");
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    false
+}
+
+/// VR: solid terrain drawn flat (`flat`), a few draws per arena page instead of one per
+/// section: the Quest's Adreno spends most of the world pass on the draws themselves
+/// (measured 2026-11-19: ~550 sections, ~1100 draws, ~20 ms for both eyes) and draws no
+/// terrain from indirect multi-draws. `HORIZON_XR_FLAT=0` keeps one draw per section.
+fn xr_flat_draws() -> bool {
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    if horizon_xr::active() {
+        return match std::env::var("HORIZON_XR_FLAT").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            // Quest 2 and Pro (Adreno 650): water, leaves and plants went missing with the
+            // flat draws (issues #6-#9); one draw per section there, as before 0.3.17.
+            _ => !OLD_ADRENO.get().copied().unwrap_or(false),
+        };
+    }
+    fake_xr_fov().is_some() && std::env::var("HORIZON_XR_FLAT").as_deref() == Ok("1")
+}
+
+/// Whether the GPU is an Adreno older than the 700s (Quest 2 and Pro: Adreno 650), set when
+/// the adapter is opened (`describe_adapter`).
+static OLD_ADRENO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn old_adreno(name: &str) -> bool {
+    let Some(at) = name.find("Adreno") else {
+        return false;
+    };
+    let digits: String = name[at..]
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse::<u32>().is_ok_and(|n| n < 700)
+}
+
+/// VR's MSAA extras of the Quest 3 (the cut-out tested per sample, translucent terrain
+/// inside the multisampled pass): on the Quest 2's Adreno 650 leaves, water and glass
+/// vanished with them (issues #6, #7), so it draws them as before there.
+/// `HORIZON_XR_MSAA_EXTRAS=1` or `0` overrides.
+fn xr_msaa_extras() -> bool {
+    match std::env::var("HORIZON_XR_MSAA_EXTRAS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => !OLD_ADRENO.get().copied().unwrap_or(false),
+    }
+}
+
+/// VR's MSAA: the cut-out pass (grass, leaves, flowers) tests the cut-out at each of the 4
+/// samples (`fs_solid_coverage`), smoothing the edges inside their textures.
+/// `HORIZON_XR_CUTOUT_AA=0` tests it once per pixel, as before.
+fn xr_cutout_fragment() -> &'static str {
+    if std::env::var("HORIZON_XR_CUTOUT_AA").as_deref() == Ok("0") || !xr_msaa_extras() {
+        "fs_solid"
+    } else {
+        "fs_solid_coverage"
+    }
+}
+
+/// `HORIZON_FAKE_XR`: a Quest 3 left eye's lens (`1`), or four tangents
+/// `left,right,up,down`; `None` when unset.
+fn fake_xr_fov() -> Option<[f32; 4]> {
+    static FOV: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+    *FOV.get_or_init(|| {
+        let value = std::env::var("HORIZON_FAKE_XR").ok()?;
+        let parts: Vec<f32> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        Some(match parts[..] {
+            [left, right, up, down] => [left, right, up, down],
+            _ => [-1.07, 0.81, 0.93, -1.14],
+        })
+    })
+}
+
+/// A view from the camera that sees everything either eye does, to cull with.
+#[cfg(any(target_os = "android", target_os = "windows"))]
+fn xr_cull_view(eyes: &[horizon_xr::Eye; 2], far: f32) -> View {
+    let [a, b] = eyes.map(|e| e.fov);
+    // The eyes' own frustums with a little to spare for the reprojection's edges: a wide
+    // margin draws sections no eye sees.
+    let margin = 1.05;
+    let fov = [
+        a[0].min(b[0]) * margin,
+        a[1].max(b[1]) * margin,
+        a[2].max(b[2]) * margin,
+        a[3].min(b[3]) * margin,
+    ];
+    xr_eye_view(
+        &horizon_xr::Eye {
+            rotation: eyes[0].rotation,
+            offset: Vec3::ZERO,
+            fov,
+        },
+        far,
+    )
+}
+
+/// `view_proj` mirrored about the horizontal plane at the camera-relative height `plane`:
+/// with F the mirror (y flips and moves to 2 * plane), `view_proj * F` negates column 1
+/// and moves column 3 by 2 * plane times column 1.
+///
+/// `mirror_inverse_view` is the inverse's other side: F * `inverse_view`.
+fn mirror_view_projection(view_proj: Mat4, plane: f32) -> Mat4 {
+    let mut m = view_proj.to_cols_array_2d();
+    let col1 = m[1];
+    m[1] = col1.map(|v| -v);
+    m[3] = std::array::from_fn(|i| m[3][i] + 2.0 * plane * col1[i]);
+    Mat4::from_cols_array_2d(&m)
+}
+
+/// The mirror's `inverse_view` (the sky's rays): what the view sees, mirrored about the
+/// horizontal plane at the camera-relative height `plane`, so F * `inverse_view`.
+fn mirror_inverse_view(inverse_view: [[f32; 4]; 4], plane: f32) -> [[f32; 4]; 4] {
+    inverse_view.map(|[x, y, z, w]| [x, 2.0 * plane * w - y, z, w])
+}
+/// Where a perspective `view_proj` sees from, in its own (camera-relative)
+/// space: the point whose clip x, y and w are all 0. `None` for a
+/// projection without one (orthographic).
+fn projection_center(view_proj: Mat4) -> Option<Vec3> {
+    let m = view_proj.as_dmat4();
+    let rows = [m.row(0), m.row(1), m.row(3)];
+    let a = glam::DMat3::from_cols(
+        DVec3::new(rows[0].x, rows[1].x, rows[2].x),
+        DVec3::new(rows[0].y, rows[1].y, rows[2].y),
+        DVec3::new(rows[0].z, rows[1].z, rows[2].z),
+    );
+    let det = a.determinant();
+    if !det.is_normal() {
+        return None;
+    }
+    let b = DVec3::new(rows[0].w, rows[1].w, rows[2].w);
+    Some((a.inverse() * -b).as_vec3())
+}
 /// Calls `draw(first, quads)` for each run of a mesh's solid quads that can
 /// face `eye` (`view::projection_center`), the mesh at the camera-relative
 /// `origin`; all of them when there is no eye.
@@ -14728,6 +15471,14 @@ mod tests {
             assert!(view.intersects_depth(p - Vec3::splat(10.0), p + Vec3::splat(10.0)));
             assert!(view.intersects_depth(Vec3::splat(f32::NAN), Vec3::ONE));
         }
+    }
+    #[test]
+    fn quest_2_and_pro_gpus_are_older_adrenos_than_the_quest_3s() {
+        assert!(super::old_adreno("Adreno (TM) 650"));
+        assert!(super::old_adreno("Adreno (TM) 540"));
+        assert!(!super::old_adreno("Adreno (TM) 740"));
+        assert!(!super::old_adreno("Adreno (TM) 830"));
+        assert!(!super::old_adreno("NVIDIA GeForce GTX 1050"));
     }
     #[test]
     fn opaque_gizmo_lines_upload_first_for_the_depth_writing_pipeline() {
@@ -16431,6 +17182,9 @@ mod tests {
         // A merged face's UV counts blocks: each takes the sprite from its own corner.
         assert_eq!(tile_uv(1.25, 2.0), [0.25, 1.0]);
         assert_eq!(tile_uv(1023.5, 3.75), [0.5, 0.75]);
+        // A block face's edge interpolated a hair past 1 keeps its own edge texels: wrapped,
+        // it drew the sprite's top row as a line along the block's bottom edge.
+        assert_eq!(tile_uv(0.5, 1.001), [0.5, 1.001]);
     }
     #[test]
     fn shader_globals_match_the_rust_layout() {

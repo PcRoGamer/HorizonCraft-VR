@@ -49,9 +49,13 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
     private Button copy, browser, advanced, mods;
     private String verifyUri = "https://www.microsoft.com/link";
     private boolean slim;
+    /** The home page's update badge, player card and the page shown. */
+    private TextView badge, homeName, homeAccount;
+    private SkinView homeSkin;
+    private int shown;
 
-    private static final int PANEL = Color.rgb(26, 27, 33);
-    private static final int FIELD = Color.rgb(20, 21, 26);
+    private static final int PANEL = Ui.CARD;
+    private static final int FIELD = Color.rgb(30, 30, 32);
 
     @Override
     protected void onCreate(Bundle state) {
@@ -63,8 +67,7 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
-        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[] {Color.rgb(22, 30, 30), Ui.BG, Color.rgb(8, 8, 11)}));
+        root.setBackground(Ui.sunset(this));
         int pad = Ui.dp(this, 16);
         root.setPadding(pad, pad, pad, pad);
 
@@ -76,7 +79,8 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = Ui.text(this, "Horizon", 22, Ui.TEXT, true);
+        TextView title = Ui.text(this, Ui.t("Скин и ник", "Skin and name"), 22, Ui.TEXT, true);
+        title.setLetterSpacing(0.06f);
         head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         TextView ver = Ui.text(this, version(), 12, Ui.MUTED, false);
         head.addView(ver);
@@ -99,7 +103,7 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         name.setSingleLine(true);
         name.setTextColor(Ui.TEXT);
         name.setHintTextColor(Ui.MUTED);
-        name.setHint("Steve_123");
+        name.setHint("Player_123");
         name.setTextSize(16);
         name.setFilters(new InputFilter[] {new InputFilter.LengthFilter(16)});
         name.setPadding(p, Ui.dp(this, 8), p, Ui.dp(this, 8));
@@ -107,6 +111,13 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         name.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                 | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         name.setText(readName());
+        name.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence t, int a, int b, int c) {}
+            public void onTextChanged(CharSequence t, int a, int b, int c) {}
+            public void afterTextChanged(android.text.Editable e) {
+                showHomeName();
+            }
+        });
         side.addView(name);
         pick = Ui.button(this, Ui.t("Скин…", "Skin…"), false);
         pick.setOnClickListener(this);
@@ -121,27 +132,18 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         left.addView(who, new LinearLayout.LayoutParams(-1, 0, 1));
 
         message = Ui.text(this, "", 12, Ui.WARN, false);
-        message.setMaxLines(3);
-        left.addView(message, Ui.gap(this, 4));
-        play = Ui.button(this, Ui.t("ИГРАТЬ", "PLAY"), true);
+        message.setMaxLines(2);
+        play = Ui.button(this, Ui.t("ИГРАТЬ В VR", "PLAY VR"), true);
         play.setTextSize(22);
         play.setLetterSpacing(0.1f);
         play.setMinHeight(Ui.dp(this, 60));
         play.setOnClickListener(this);
-        left.addView(play, Ui.gap(this, 6));
-        root.addView(left, new LinearLayout.LayoutParams(0, -1, 1));
+        play.setTextColor(Color.BLACK);
+        play.setShadowLayer(0, 0, 0, 0);
 
-        // Right: settings.
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackground(Ui.rounded(this, PANEL, Ui.EDGE, 16));
-        scroll.setVerticalScrollBarEnabled(false);
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 4), Ui.dp(this, 16), Ui.dp(this, 16));
-        scroll.addView(card);
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, -1, 1.15f);
-        rightLp.leftMargin = Ui.dp(this, 14);
-        root.addView(scroll, rightLp);
+        // The menu's pages: each section its own scrolling page.
+        LinearLayout accountBox = page(), updatesBox = page(), settingsBox = page(), modsBox = page();
+        LinearLayout card = accountBox;
 
         Ui.section(card, Ui.t("Аккаунт Microsoft", "Microsoft account"));
         accountStatus = Ui.text(this, accountLine(), 15, Ui.TEXT, true);
@@ -206,66 +208,216 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         advancedBox.setVisibility(View.GONE);
         card.addView(advancedBox, Ui.gap(this, 6));
 
-        Ui.section(card, Ui.t("Драйвер Vulkan · экспериментально", "Vulkan driver · experimental"));
-        driverStatus = Ui.text(this, Turnip.status(this), 13, Ui.TEXT, false);
-        card.addView(driverStatus);
-        if (new File(getFilesDir(), "vulkan-driver.failed").isFile()) {
-            card.addView(Ui.text(this, Ui.t(
-                    "Свой драйвер не запустился в прошлый раз, игра вернулась на системный. Попробуйте другую сборку Turnip.",
-                    "The custom driver did not start last time, so the game went back to the system one. Try another Turnip build."),
-                    12, Ui.WARN, false));
-        }
-        card.addView(Ui.text(this, Ui.t(
-                "Zip с Turnip (libvulkan_freedreno.so). На части Snapdragon быстрее системного. Если игра с ним не стартует, следующий запуск будет на системном.",
-                "A Turnip zip (libvulkan_freedreno.so). Faster than the system driver on some Snapdragons. If the game fails to start with it, the next launch uses the system one."),
-                12, Ui.MUTED, false));
-        LinearLayout drivers = new LinearLayout(this);
-        drivers.setOrientation(LinearLayout.HORIZONTAL);
-        driver = Ui.button(this, Ui.t("Установить Turnip", "Install Turnip"), false);
-        driver.setOnClickListener(this);
-        systemDriver = Ui.button(this, Ui.t("Системный", "System"), false);
-        systemDriver.setOnClickListener(this);
-        drivers.addView(driver, new LinearLayout.LayoutParams(0, -2, 1));
-        LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(0, -2, 1);
-        dl.leftMargin = Ui.dp(this, 8);
-        drivers.addView(systemDriver, dl);
-        card.addView(drivers, Ui.gap(this, 8));
-        final File safeMode = new File(getFilesDir(), "safe-mode.txt");
-        if (safeMode.isFile()) {
-            card.addView(Ui.text(this, Ui.t(
-                    "Безопасный запуск: Vulkan не стартовал, игра работает на OpenGL ES и может быть медленнее.",
-                    "Safe start: Vulkan did not start, so the game runs on OpenGL ES and can be slower."),
-                    12, Ui.WARN, false), Ui.gap(this, 8));
-            Button vulkan = Ui.button(this, Ui.t("Попробовать Vulkan снова", "Try Vulkan again"), false);
-            vulkan.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    safeMode.delete();
-                    new File(getFilesDir(), "launch.pending").delete();
-                    v.setEnabled(false);
-                    ((Button) v).setText(Ui.t("Перезапустите игру", "Restart the game"));
+        // Horizon VR's own settings and updates.
+        card = updatesBox;
+        Ui.section(card, Ui.t("Обновления", "Updates"));
+        final TextView updateStatus = Ui.text(this, "HorizonCraft VR v" + Updater.installed(this)
+                + Ui.t(" · проверка…", " · checking…"), 14, Ui.TEXT, true);
+        card.addView(updateStatus);
+        final Button update = Ui.button(this, "", true);
+        update.setVisibility(View.GONE);
+        card.addView(update, Ui.gap(this, 6));
+        Updater.check(this, new Updater.Found() {
+            public void found(final Updater.Release release) {
+                if (release == null) {
+                    updateStatus.setText("HorizonCraft VR v" + Updater.installed(ProfileActivity.this)
+                            + Ui.t(" · последняя версия", " · up to date"));
+                    return;
                 }
-            });
-            card.addView(vulkan, Ui.gap(this, 8));
-        }
-
-        Ui.section(card, Ui.t("Экран", "Screen"));
-        Button cutout = Ui.button(this, cutoutLabel(), false);
-        cutout.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                String next = "short";
-                String cur = cutoutMode();
-                if (cur.equals("short")) next = "never";
-                else if (cur.equals("never")) next = "always";
-                try {
-                    Files.write(new File(getFilesDir(), "cutout.txt").toPath(), (next + "\n").getBytes(StandardCharsets.UTF_8));
-                } catch (Exception ignored) {
-                }
-                HorizonActivity.applyCutout(ProfileActivity.this);
-                ((Button) v).setText(cutoutLabel());
+                updateStatus.setText(Ui.t("Доступна новая версия ", "New version available: ") + release.version);
+                badge.setText(Ui.t("Обновление ", "Update ") + release.version);
+                badge.setVisibility(View.VISIBLE);
+                update.setText(Ui.t("Обновить до ", "Update to ") + release.version);
+                update.setVisibility(View.VISIBLE);
+                update.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        update.setEnabled(false);
+                        Updater.install(ProfileActivity.this, release, new Updater.Progress() {
+                            public void status(String text, boolean finished) {
+                                update.setText(text);
+                                if (finished) update.setEnabled(true);
+                            }
+                        });
+                    }
+                });
             }
         });
-        card.addView(cutout, Ui.gap(this, 4));
 
+        card = settingsBox;
+        Ui.section(card, Ui.t("Настройки VR", "VR settings"));
+        card.addView(Ui.text(this, Ui.t(
+                "Эти настройки подобраны для Quest 3: 72 Гц с SpaceWarp, ровно и резко. Лучше их не менять; если что-то изменили, кнопка ниже вернёт рекомендуемые.",
+                "These settings are tuned for the Quest 3: 72 Hz with SpaceWarp, smooth and sharp. Best left as they are; if you changed something, the button below brings back the recommended ones."),
+                13, Ui.WARN, false));
+        final Button resetButton = Ui.button(this, Ui.t("Вернуть рекомендуемые настройки", "Restore recommended settings"), true);
+        card.addView(resetButton, Ui.gap(this, 8));
+        final Button paceButton = Ui.button(this, "", false);
+        final Button msaaButton = Ui.button(this, "", false);
+        final Button scaleButton = Ui.button(this, "", false);
+        final Button boostButton = Ui.button(this, "", false);
+        final Button warpButton = Ui.button(this, "", false);
+        final Button colorButton = Ui.button(this, "", false);
+        final Button shaderButton = Ui.button(this, "", false);
+        final Button bodyButton = Ui.button(this, "", false);
+        // 1.0.1 wrote vivid colours for everyone: a file without `colours=` (the player's own
+        // choice, since 1.0.2) goes back to 1.0's natural ones.
+        vividOn = vrSetting("colours", 0) >= 1 && vrSetting("contrast", 1.0f) > 1.001f;
+        shaderOn = vrSetting("shader", 0) != 0;
+        bodyOn = vrSetting("body", 1) != 0;
+        final boolean[] pace = {vrSetting("pace", 1) != 0};
+        msaaOn = vrSetting("msaa", 1) != 0;
+        boostOn = vrSetting("boost", 1) != 0;
+        warpOn = vrSetting("spacewarp", 1) != 0;
+        vrScale = vrSetting("scale", 0);
+        // One mode, Quality: a sharp image with the chunks it can draw smoothly. Applied once
+        // (the game's options can still be changed in the game afterwards).
+        // With MSAA the edges are smooth at 1.0x: 1.4x on top of it was four times the samples
+        // of 1.0x, and the game fell to a third of 90 Hz.
+        // (`preset`: the defaults' version; an older file takes the new ones once.)
+        if (!"quality".equals(vrMode()) || vrSetting("preset", 0) < 4) {
+            vrScale = qualityScale();
+            applyMode("quality", pace[0]);
+        }
+        final TextView summary = Ui.text(this, "", 13, Ui.TEXT, true);
+        final Runnable showVr = new Runnable() {
+            public void run() {
+                paceButton.setText(Ui.t("Ровные кадры: ", "Frame pacing: ") + (pace[0] ? "Auto" : "Off"));
+                msaaButton.setText("Antialiasing MSAA: " + (msaaOn ? "4x" : "Off"));
+                scaleButton.setText(String.format(java.util.Locale.ROOT, Ui.t("Разрешение: %.2fx", "Resolution: %.2fx"), vrScale));
+                boostButton.setText(Ui.t("Ускорение: ", "Performance boost: ") + (boostOn ? "On" : "Off"));
+                warpButton.setText("SpaceWarp: " + (warpOn ? "On" : "Off"));
+                colorButton.setText(Ui.t("Цвета: ", "Colours: ") + (vividOn ? Ui.t("яркие", "vivid") : Ui.t("обычные", "natural")));
+                shaderButton.setText(Ui.t("VR-шейдер: ", "VR shader: ") + (shaderOn ? "On" : "Off"));
+                bodyButton.setText(Ui.t("Жесты телом: ", "Body gestures: ") + (bodyOn ? "On" : "Off"));
+                summary.setText(String.format(java.util.Locale.ROOT,
+                        "Quality · %.2fx · 72 Hz · 6 chunks · anisotropic 8x%s", vrScale, msaaOn ? " · MSAA 4x" : ""));
+            }
+        };
+        showVr.run();
+        resetButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                msaaOn = true;
+                boostOn = true;
+                warpOn = true;
+                vividOn = false;
+                pace[0] = true;
+                vrScale = qualityScale();
+                applyMode("quality", true);
+                showVr.run();
+                resetButton.setText(Ui.t("Рекомендуемые настройки ✓", "Recommended settings ✓"));
+            }
+        });
+        paceButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                pace[0] = !pace[0];
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        card.addView(summary);
+        msaaButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                msaaOn = !msaaOn;
+                vrScale = qualityScale();
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        scaleButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                // The next step up, then round again: sharper costs frames.
+                float[] steps = msaaOn ? new float[] {1.0f, 1.15f, 1.3f} : new float[] {1.2f, 1.4f};
+                float next = steps[0];
+                for (float step : steps) {
+                    if (step > vrScale + 0.01f) {
+                        next = step;
+                        break;
+                    }
+                }
+                vrScale = next;
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        warpButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                warpOn = !warpOn;
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        boostButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                boostOn = !boostOn;
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        colorButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                vividOn = !vividOn;
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        card.addView(colorButton, Ui.gap(this, 6));
+        card.addView(Ui.text(this, Ui.t(
+                "Яркие цвета: чуть больше контраста и цвета в шлеме, картинка чётче.",
+                "Vivid colours: a little more contrast and colour in the headset, for a crisper picture. Natural shows the game's own colours."),
+                12, Ui.MUTED, false));
+        shaderButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                shaderOn = !shaderOn;
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        card.addView(shaderButton, Ui.gap(this, 6));
+        bodyButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                bodyOn = !bodyOn;
+                saveVr(vrScale, 72, pace[0]);
+                showVr.run();
+            }
+        });
+        card.addView(Ui.text(this, Ui.t(
+                "VR-шейдер: тёплый свет факелов, блики и отражение неба на воде, сияние заката у горизонта, мягкий туман.",
+                "VR shader: warmer torch light, light ripples and the sky's reflection on water, a sunset glow along the horizon, softer fog."),
+                12, Ui.MUTED, false));
+        card.addView(bodyButton, Ui.gap(this, 6));
+        card.addView(Ui.text(this, Ui.t(
+                "Жесты телом (как в Vivecraft): подпрыгните, чтобы прыгнуть, присядьте, чтобы красться; рука за головой берёт первый слот (левая меняет руки). Выключите, если играете сидя.",
+                "Body gestures (as in Vivecraft): jump for real to jump, crouch to sneak; a hand reaching behind your head takes the first hotbar slot (the left one swaps hands). Turn off if you play seated."),
+                12, Ui.MUTED, false));
+        card.addView(scaleButton, Ui.gap(this, 6));
+        card.addView(Ui.text(this, Ui.t(
+                "Разрешение: выше — резче, но меньше кадров.",
+                "Resolution: higher is sharper, but draws fewer frames. Try a step up or down to find what your eyes prefer."),
+                12, Ui.MUTED, false));
+        card.addView(boostButton, Ui.gap(this, 6));
+        card.addView(Ui.text(this, Ui.t(
+                "Ускорение: процессор и графика шлема на максимуме. Больше кадров, шлем теплее, батарея садится быстрее.",
+                "Performance boost: the headset's CPU and GPU at their highest clocks. More frames; the headset runs warmer and the battery drains faster."),
+                12, Ui.MUTED, false));
+        card.addView(warpButton, Ui.gap(this, 6));
+        card.addView(Ui.text(this, Ui.t(
+                "SpaceWarp: игра рисует половину кадров, шлем досчитывает остальные. Плавнее при большей дальности.",
+                "SpaceWarp: the game draws half the frames and the headset makes up the rest from how everything moves. Smoother with more chunks; turn it off if you see warping."),
+                12, Ui.MUTED, false));
+        card.addView(paceButton, Ui.gap(this, 6));
+        card.addView(msaaButton, Ui.gap(this, 6));
+        card.addView(Ui.text(this, Ui.t(
+                "MSAA сглаживает края блоков вдали. Если игра не запускается или тормозит, выключите его.",
+                "MSAA smooths the shimmering edges of far blocks. If the game does not start or runs slowly, turn it off."),
+                12, Ui.MUTED, false));
+        card.addView(Ui.text(this, Ui.t(
+                "Ровные кадры: если игра не успевает, она рисует каждый второй кадр ровно, без рывков.",
+                "Frame pacing: when the game cannot keep up, it draws every second frame evenly instead of unevenly, without micro-stutter."),
+                12, Ui.MUTED, false));
+
+        // Horizon VR: no Vulkan driver choice (the headset's runtime always uses the system's)
+        // and no screen cutout setting (the headset has no cutout).
+        card = modsBox;
         Ui.section(card, Ui.t("Моды", "Mods"));
         card.addView(Ui.text(this, Ui.t(
                 ".hnmod со сборкой для Android или .hmod. Или положите файл в Android/data/dev.horizonlab.horizon/files/mods/.",
@@ -274,12 +426,171 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         mods = Ui.button(this, Ui.t("Установить мод", "Install a mod"), false);
         mods.setOnClickListener(this);
         card.addView(mods, Ui.gap(this, 8));
+        packsBox = new LinearLayout(this);
+        packsBox.setOrientation(LinearLayout.VERTICAL);
+        card.addView(packsBox, Ui.gap(this, 4));
+        fillPacks();
 
+        // The layout: a menu down the left (icons and names), the pages beside it. The home
+        // page is the night landscape with the player's card and Play at the bottom, and the
+        // update badge at the top right.
+        root.setPadding(0, 0, 0, 0);
+        root.setBackground(Ui.sunset(this));
+        final FrameLayout content = new FrameLayout(this);
+        FrameLayout home = new FrameLayout(this);
+        // Top: the name and, on the right, the badge for a new version.
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(Ui.dp(this, 28), Ui.dp(this, 22), Ui.dp(this, 22), 0);
+        LinearLayout brandBox = new LinearLayout(this);
+        brandBox.setOrientation(LinearLayout.VERTICAL);
+        TextView brand = Ui.text(this, "HorizonCraft VR", 34, Ui.TEXT, true);
+        brand.setLetterSpacing(0.02f);
+        brand.setShadowLayer(Ui.dp(this, 8), 0, Ui.dp(this, 2), Color.argb(160, 0, 0, 0));
+        brandBox.addView(brand);
+        TextView tagline = Ui.text(this, "Minecraft: Java Edition 26.3 · Meta Quest 3", 14, Ui.MUTED, false);
+        brandBox.addView(tagline);
+        top.addView(brandBox, new LinearLayout.LayoutParams(0, -2, 1));
+        badge = new TextView(this);
+        badge.setTextSize(14);
+        badge.setTextColor(Color.WHITE);
+        badge.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        badge.setGravity(Gravity.CENTER);
+        badge.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        badge.setBackground(Ui.pressable(this, Ui.GREEN, 0, 20));
+        badge.setCompoundDrawablePadding(Ui.dp(this, 8));
+        badge.setCompoundDrawables(Ui.icon(this, Ui.Glyph.UPDATES, Color.WHITE, 18), null, null, null);
+        badge.setVisibility(View.GONE);
+        top.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+        home.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+        // Bottom: the player's card and Play.
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(Ui.rounded(this, Ui.CARD, Ui.EDGE, 20));
+        bar.setElevation(Ui.dp(this, 8));
+        bar.setPadding(Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14), Ui.dp(this, 14));
+        homeSkin = new SkinView(this);
+        homeSkin.setBackground(Ui.rounded(this, FIELD, 0, 12));
+        int hs = Ui.dp(this, 6);
+        homeSkin.setPadding(hs, hs, hs, hs);
+        bar.addView(homeSkin, new LinearLayout.LayoutParams(Ui.dp(this, 56), Ui.dp(this, 84)));
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 14), 0);
+        homeName = Ui.text(this, "", 18, Ui.TEXT, true);
+        info.addView(homeName);
+        homeAccount = Ui.text(this, "", 13, Ui.MUTED, false);
+        info.addView(homeAccount);
+        info.addView(message);
+        bar.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        play.setText(Ui.t("  ИГРАТЬ", "  PLAY"));
+        play.setTextSize(22);
+        play.setLetterSpacing(0.12f);
+        play.setCompoundDrawables(Ui.icon(this, Ui.Glyph.PLAY, Color.WHITE, 22), null, null, null);
+        play.setPadding(Ui.dp(this, 28), 0, Ui.dp(this, 32), 0);
+        play.setBackground(Ui.pressable(this, Ui.GREEN, 0, 14));
+        play.setTextColor(Color.WHITE);
+        bar.addView(play, new LinearLayout.LayoutParams(Ui.dp(this, 240), Ui.dp(this, 68)));
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+        int bm = Ui.dp(this, 22);
+        barLp.setMargins(bm, bm, bm, bm);
+        home.addView(bar, barLp);
+        left.setPadding(Ui.dp(this, 24), Ui.dp(this, 20), Ui.dp(this, 24), Ui.dp(this, 24));
+        left.setBackground(Ui.rounded(this, Ui.CARD, Ui.EDGE, 20));
+        FrameLayout skinPage = new FrameLayout(this);
+        int sm = Ui.dp(this, 20);
+        skinPage.setPadding(sm, sm, sm, sm);
+        skinPage.addView(left, new FrameLayout.LayoutParams(-1, -1));
+        final View[] pages = {home, skinPage, wrap(settingsBox), wrap(controlsPage()), wrap(modsBox), wrap(accountBox), wrap(updatesBox)};
+        final Ui.Glyph[] glyphs = {Ui.Glyph.HOME, Ui.Glyph.SKIN, Ui.Glyph.SETTINGS, Ui.Glyph.CONTROLS, Ui.Glyph.MODS, Ui.Glyph.ACCOUNT, Ui.Glyph.UPDATES};
+        final String[] names = {
+            Ui.t("Главная", "Home"),
+            Ui.t("Скин", "Skin"),
+            Ui.t("Настройки", "Settings"),
+            Ui.t("Управление", "Controls"),
+            Ui.t("Моды и паки", "Mods & packs"),
+            Ui.t("Аккаунт", "Account"),
+            Ui.t("Обновления", "Updates"),
+        };
+        for (View page : pages) content.addView(page, new FrameLayout.LayoutParams(-1, -1));
+        LinearLayout menu = new LinearLayout(this);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setBackgroundColor(Color.argb(235, 16, 20, 27));
+        menu.setPadding(Ui.dp(this, 12), Ui.dp(this, 18), Ui.dp(this, 12), Ui.dp(this, 12));
+        menu.setElevation(Ui.dp(this, 6));
+        LinearLayout logo = new LinearLayout(this);
+        logo.setOrientation(LinearLayout.HORIZONTAL);
+        logo.setGravity(Gravity.CENTER_VERTICAL);
+        logo.setPadding(Ui.dp(this, 10), 0, 0, Ui.dp(this, 16));
+        View mark = new View(this);
+        mark.setBackground(Ui.rounded(this, Ui.GREEN, 0, 6));
+        logo.addView(mark, new LinearLayout.LayoutParams(Ui.dp(this, 22), Ui.dp(this, 22)));
+        TextView logoText = Ui.text(this, "HorizonCraft", 17, Ui.TEXT, true);
+        logoText.setPadding(Ui.dp(this, 10), 0, 0, 0);
+        logo.addView(logoText);
+        menu.addView(logo);
+        final TextView[] entries = new TextView[pages.length];
+        final Runnable refresh = new Runnable() {
+            public void run() {
+                for (int i = 0; i < pages.length; i++) {
+                    boolean on = i == shown;
+                    pages[i].setVisibility(on ? View.VISIBLE : View.GONE);
+                    entries[i].setTextColor(on ? Ui.TEXT : Ui.MUTED);
+                    entries[i].setCompoundDrawables(Ui.icon(ProfileActivity.this, glyphs[i], on ? Ui.GREEN : Ui.MUTED, 22), null, null, null);
+                    entries[i].setBackground(on
+                            ? Ui.pressable(ProfileActivity.this, Ui.STONE, 0, 12)
+                            : Ui.pressable(ProfileActivity.this, Color.argb(0, 16, 20, 27), 0, 12));
+                }
+            }
+        };
+        for (int i = 0; i < pages.length; i++) {
+            final int index = i;
+            TextView entry = Ui.text(this, names[i], 15, Ui.MUTED, true);
+            entry.setGravity(Gravity.CENTER_VERTICAL);
+            entry.setCompoundDrawablePadding(Ui.dp(this, 14));
+            entry.setPadding(Ui.dp(this, 14), 0, Ui.dp(this, 10), 0);
+            entry.setClickable(true);
+            entry.setFocusable(true);
+            entry.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    shown = index;
+                    refresh.run();
+                }
+            });
+            entries[i] = entry;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, Ui.dp(this, 50));
+            lp.topMargin = Ui.dp(this, 4);
+            menu.addView(entry, lp);
+        }
+        View spacer = new View(this);
+        menu.addView(spacer, new LinearLayout.LayoutParams(-1, 0, 1));
+        TextView menuVersion = Ui.text(this, "HorizonCraft VR " + version(), 12, Ui.MUTED, false);
+        menuVersion.setPadding(Ui.dp(this, 10), 0, 0, 0);
+        menu.addView(menuVersion);
+        badge.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                shown = pages.length - 1;
+                refresh.run();
+            }
+        });
+        root.addView(menu, new LinearLayout.LayoutParams(Ui.dp(this, 220), -1));
+        root.addView(content, new LinearLayout.LayoutParams(0, -1, 1));
+        refresh.run();
         setContentView(root);
         hideBars();
         refreshAccount();
         updateModel();
         showPreview();
+    }
+
+    /** The name on the home page's card: the typed one, else the game's own default. */
+    private void showHomeName() {
+        if (homeName == null) return;
+        String n = Msa.signedIn(this);
+        if (n.isEmpty()) n = name.getText().toString().trim();
+        homeName.setText(n.isEmpty() ? "Player" : n);
     }
 
     @Override
@@ -295,6 +606,363 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
                 c.hide(android.view.WindowInsets.Type.systemBars());
                 c.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
             }
+        }
+    }
+
+    /** A page of the menu: a padded column, scrolled by `wrap`. */
+    private LinearLayout page() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(Ui.dp(this, 24), Ui.dp(this, 8), Ui.dp(this, 24), Ui.dp(this, 24));
+        return box;
+    }
+
+    private View wrap(LinearLayout box) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
+        // A dark panel over the stone bricks, so the text reads.
+        box.setBackground(Ui.rounded(this, Ui.CARD, Ui.EDGE, 20));
+        FrameLayout frame = new FrameLayout(this);
+        int m = Ui.dp(this, 20);
+        frame.setPadding(m, m, m, m);
+        frame.addView(box, new FrameLayout.LayoutParams(-1, -2));
+        scroll.addView(frame);
+        return scroll;
+    }
+
+    private LinearLayout packsBox;
+
+    /** What is installed, folder by folder, each file with a button to remove it. */
+    private void fillPacks() {
+        if (packsBox == null) return;
+        packsBox.removeAllViews();
+        String[][] folders = {
+            {"mods", Ui.t("Моды (.hnmod)", "Mods (.hnmod)")},
+            {"horizon-mods", Ui.t("Моды контента (.hmod)", "Content mods (.hmod)")},
+            {"resourcepacks", Ui.t("Ресурспаки", "Resource packs")},
+            {"shaderpacks", Ui.t("Шейдеры", "Shader packs")},
+        };
+        for (String[] folder : folders) {
+            Ui.section(packsBox, folder[1]);
+            File[] files = new File(dir, folder[0]).listFiles();
+            if (files != null) java.util.Arrays.sort(files);
+            int shownFiles = 0;
+            for (final File f : files == null ? new File[0] : files) {
+                if (f.getName().startsWith(".")) continue;
+                shownFiles++;
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(Ui.dp(this, 14), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
+                row.setBackground(Ui.rounded(this, FIELD, 0, 10));
+                LinearLayout names = new LinearLayout(this);
+                names.setOrientation(LinearLayout.VERTICAL);
+                names.addView(Ui.text(this, f.getName(), 14, Ui.TEXT, true));
+                long kb = f.isDirectory() ? 0 : Math.max(1, f.length() / 1024);
+                names.addView(Ui.text(this, f.isDirectory() ? Ui.t("папка", "folder") : (kb >= 1024 ? kb / 1024 + " MB" : kb + " KB"), 12, Ui.MUTED, false));
+                row.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
+                final Button remove = Ui.button(this, Ui.t("Удалить", "Remove"), false);
+                remove.setMinHeight(Ui.dp(this, 38));
+                remove.setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
+                        // A second press removes it: no file goes on one stray click.
+                        if (remove.getTag() == null) {
+                            remove.setTag(Boolean.TRUE);
+                            remove.setText(Ui.t("Точно удалить?", "Remove for good?"));
+                            remove.setTextColor(Ui.WARN);
+                            return;
+                        }
+                        deleteAll(f);
+                        fillPacks();
+                    }
+                });
+                row.addView(remove, new LinearLayout.LayoutParams(-2, -2));
+                packsBox.addView(row, Ui.gap(this, 6));
+            }
+            if (shownFiles == 0) packsBox.addView(Ui.text(this, Ui.t("Пусто", "Nothing here yet"), 13, Ui.MUTED, false));
+        }
+        packsBox.addView(Ui.text(this, Ui.t(
+                "Ресурспаки и шейдеры включаются в игре (Настройки → Пакеты ресурсов). Файлы можно положить в Android/data/dev.horizonlab.horizon/files/ через приложение Файлы.",
+                "Resource packs and shaders are turned on in the game (Options → Resource Packs). Files can also be copied into Android/data/dev.horizonlab.horizon/files/ with the Files app."),
+                12, Ui.MUTED, false), Ui.gap(this, 12));
+    }
+
+    private static void deleteAll(File f) {
+        File[] inside = f.listFiles();
+        if (inside != null) for (File c : inside) deleteAll(c);
+        f.delete();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // A mod installed meanwhile (ModImportActivity) shows in the list.
+        fillPacks();
+    }
+
+    /** horizon-controls.txt in the game folder: the controls page's choices (android_main). */
+    private File controlsFile() {
+        return new File(dir, "horizon-controls.txt");
+    }
+
+    /** The physical buttons, in horizon-xr's `BUTTON_NAMES` order. */
+    private static final String[] BUTTON_KEYS = {"a", "b", "x", "y", "lstick", "rstick", "lgrip", "rgrip"};
+
+    private static String buttonName(int i) {
+        String[] names = {"A", "B", "X", "Y", Ui.t("Клик левого стика", "Left stick click"),
+            Ui.t("Клик правого стика", "Right stick click"), Ui.t("Левый хват", "Left grip"), Ui.t("Правый хват", "Right grip")};
+        return names[i];
+    }
+
+    /** The controls page: each job's button (a press gives it the next one, swapped with
+     * the job that had it, so every job keeps a button), the sticks and the turning. */
+    private LinearLayout controlsPage() {
+        final LinearLayout box = page();
+        final int[] buttons = {0, 1, 2, 3, 4, 5, 6, 7};
+        final boolean[] swap = {false};
+        final int[] snap = {0};
+        try {
+            for (String line : new String(Files.readAllBytes(controlsFile().toPath()), StandardCharsets.UTF_8).split("\n")) {
+                String[] kv = line.trim().split("=", 2);
+                if (kv.length != 2) continue;
+                if (kv[0].equals("sticks")) swap[0] = kv[1].trim().equals("swap");
+                else if (kv[0].equals("snap")) snap[0] = Integer.parseInt(kv[1].trim());
+                else {
+                    int job = java.util.Arrays.asList(BUTTON_KEYS).indexOf(kv[0].trim());
+                    int button = java.util.Arrays.asList(BUTTON_KEYS).indexOf(kv[1].trim());
+                    if (job >= 0 && button >= 0) buttons[job] = button;
+                }
+            }
+        } catch (Exception ignored) {
+            // No file yet: the default controls.
+        }
+        final String[] jobs = {
+            Ui.t("Прыжок", "Jump"),
+            Ui.t("Чат / назад · быстрый перенос в инвентаре", "Chat / back · quick move in inventories"),
+            Ui.t("Выбросить предмет", "Drop item"),
+            Ui.t("Инвентарь", "Inventory"),
+            Ui.t("Бег", "Sprint"),
+            Ui.t("Присесть", "Sneak"),
+            Ui.t("Сменить руку · половина стака в меню", "Swap hands · half a stack in menus"),
+            Ui.t("Один предмет в меню · Shift-клик", "Place one in menus · shift-click"),
+        };
+        Ui.section(box, Ui.t("Кнопки", "Buttons"));
+        box.addView(Ui.text(this, Ui.t(
+                "Нажмите на кнопку справа, чтобы дать действию другую кнопку. Действие, у которого она была, получит прежнюю. Применяется при следующем запуске игры.",
+                "Press the button on the right to give that action another button; the action that had it takes the old one. Applies the next time the game starts."),
+                12, Ui.MUTED, false));
+        final Button[] choice = new Button[jobs.length];
+        final Button swapButton = Ui.button(this, "", false);
+        final Button snapButton = Ui.button(this, "", false);
+        final Runnable save = new Runnable() {
+            public void run() {
+                StringBuilder out = new StringBuilder();
+                for (int i = 0; i < buttons.length; i++) {
+                    if (buttons[i] != i) out.append(BUTTON_KEYS[i]).append('=').append(BUTTON_KEYS[buttons[i]]).append('\n');
+                }
+                if (swap[0]) out.append("sticks=swap\n");
+                if (snap[0] > 0) out.append("snap=").append(snap[0]).append('\n');
+                try {
+                    write(controlsFile(), out.toString().getBytes(StandardCharsets.UTF_8));
+                } catch (Exception e) {
+                    message.setText(Ui.t("Не удалось сохранить.", "Could not save."));
+                }
+                for (int i = 0; i < choice.length; i++) {
+                    choice[i].setText(buttonName(buttons[i]));
+                    choice[i].setTextColor(buttons[i] != i ? Ui.GREEN : Ui.TEXT);
+                }
+                swapButton.setText(swap[0]
+                        ? Ui.t("Ходьба: правый стик, поворот: левый", "Walk: right stick · turn: left stick")
+                        : Ui.t("Ходьба: левый стик, поворот: правый", "Walk: left stick · turn: right stick"));
+                snapButton.setText(snap[0] == 0
+                        ? Ui.t("Поворот: плавный", "Turning: smooth")
+                        : Ui.t("Поворот: рывком ", "Turning: snap ") + snap[0] + "°");
+            }
+        };
+        for (int i = 0; i < jobs.length; i++) {
+            final int job = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.addView(Ui.text(this, jobs[i], 14, Ui.TEXT, false), new LinearLayout.LayoutParams(0, -2, 1));
+            choice[i] = Ui.button(this, "", false);
+            choice[i].setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    int next = (buttons[job] + 1) % buttons.length;
+                    for (int other = 0; other < buttons.length; other++) {
+                        if (buttons[other] == next) buttons[other] = buttons[job];
+                    }
+                    buttons[job] = next;
+                    save.run();
+                }
+            });
+            row.addView(choice[i], new LinearLayout.LayoutParams(Ui.dp(this, 200), -2));
+            box.addView(row, Ui.gap(this, 6));
+        }
+        box.addView(Ui.text(this, Ui.t(
+                "Курки всегда: правый — атака и выбор, левый — использовать. Кнопка меню — пауза.",
+                "The triggers stay as they are: right attacks and picks, left uses. The menu button pauses."),
+                12, Ui.MUTED, false), Ui.gap(this, 6));
+        Ui.section(box, Ui.t("Стики и поворот", "Sticks and turning"));
+        swapButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                swap[0] = !swap[0];
+                save.run();
+            }
+        });
+        box.addView(swapButton, Ui.gap(this, 4));
+        box.addView(Ui.text(this, Ui.t("Для левшей: ходьба правым стиком.", "For left-handed players: walk with the right stick."), 12, Ui.MUTED, false));
+        snapButton.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                int[] steps = {0, 30, 45, 90};
+                int at = 0;
+                for (int i = 0; i < steps.length; i++) if (steps[i] == snap[0]) at = i;
+                snap[0] = steps[(at + 1) % steps.length];
+                save.run();
+            }
+        });
+        box.addView(snapButton, Ui.gap(this, 8));
+        box.addView(Ui.text(this, Ui.t(
+                "Поворот рывком меньше укачивает: стик в сторону поворачивает сразу на шаг.",
+                "Snap turning is easier on the stomach: the stick pushed aside turns at once by the step."),
+                12, Ui.MUTED, false));
+        final Button reset = Ui.button(this, Ui.t("Вернуть управление по умолчанию", "Restore the default controls"), false);
+        reset.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                for (int i = 0; i < buttons.length; i++) buttons[i] = i;
+                swap[0] = false;
+                snap[0] = 0;
+                save.run();
+            }
+        });
+        box.addView(reset, Ui.gap(this, 16));
+        save.run();
+        return box;
+    }
+
+    /** horizon-vr.txt in the game folder: the VR settings the game reads at start (android_main). */
+    private File vrFile() {
+        return new File(SetupActivity.home(this), "horizon-vr.txt");
+    }
+
+    private float vrSetting(String key, float fallback) {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(vrFile()))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] kv = line.split("=", 2);
+                if (kv.length == 2 && kv[0].trim().equals(key)) return Float.parseFloat(kv[1].trim());
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback;
+    }
+
+    /** The mode saved in horizon-vr.txt, or null before one was chosen. */
+    private String vrMode() {
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(vrFile()))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.startsWith("mode=")) return line.substring(5).trim();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * A mode: the headset's resolution and refresh rate (horizon-vr.txt, read by the game at
+     * start) and the game's heaviest options (options.txt in the game folder).
+     */
+    private void applyMode(String mode, boolean pace) {
+        float scale;
+        int hz, distance, simulation, biome;
+        String clouds, particles, entities;
+        // Anisotropic filtering keeps far, slanted block faces sharp (textureFiltering 2).
+        int filtering = mode.equals("performance") ? 0 : 2;
+        int anisotropy = mode.equals("quality") ? 3 : 2;
+        // All three play smoothly at 72 Hz: Quality spends the GPU on a sharper image and keeps
+        // fewer chunks, Performance spends it on chunks with a softer image, Balanced sits between.
+        if (mode.equals("performance")) {
+            scale = 0.8f; hz = 72; distance = 12; simulation = 8; clouds = "\"false\""; particles = "1"; biome = 1; entities = "1.0";
+        } else if (mode.equals("quality")) {
+            // Low game options under the sharp image: no clouds, fewer particles, plain biome
+            // blending, a short simulation distance.
+            scale = vrScale; hz = 72; distance = 6; simulation = 5; clouds = "\"false\""; particles = "1"; biome = 1; entities = "1.0";
+        } else {
+            scale = 1.0f; hz = 72; distance = 9; simulation = 8; clouds = "\"fast\""; particles = "0"; biome = 2; entities = "1.0";
+        }
+        try (java.io.FileWriter w = new java.io.FileWriter(vrFile())) {
+            w.write(String.format(java.util.Locale.ROOT, "mode=%s\nscale=%.2f\nhz=%d\npace=%d\nmsaa=%d\nboost=%d\nspacewarp=%d\npreset=4\n%s", mode, scale, hz, pace ? 1 : 0, msaaOn ? 1 : 0, boostOn ? 1 : 0, warpOn ? 1 : 0, colorLines()));
+        } catch (Exception ignored) {
+        }
+        java.util.LinkedHashMap<String, String> set = new java.util.LinkedHashMap<>();
+        set.put("renderDistance", String.valueOf(distance));
+        set.put("simulationDistance", String.valueOf(simulation));
+        set.put("renderClouds", clouds);
+        set.put("particles", particles);
+        set.put("biomeBlendRadius", String.valueOf(biome));
+        set.put("entityDistanceScaling", entities);
+        set.put("mipmapLevels", "4");
+        set.put("textureFiltering", String.valueOf(filtering));
+        set.put("maxAnisotropyBit", String.valueOf(anisotropy));
+        File options = new File(SetupActivity.home(this), "options.txt");
+        java.util.List<String> lines = new java.util.ArrayList<>();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(options))) {
+            String line;
+            while ((line = r.readLine()) != null) lines.add(line);
+        } catch (Exception ignored) {
+        }
+        for (java.util.Map.Entry<String, String> e : set.entrySet()) {
+            boolean found = false;
+            for (int i = 0; i < lines.size(); i++) {
+                if (lines.get(i).startsWith(e.getKey() + ":")) {
+                    lines.set(i, e.getKey() + ":" + e.getValue());
+                    found = true;
+                }
+            }
+            if (!found) lines.add(e.getKey() + ":" + e.getValue());
+        }
+        try (java.io.FileWriter w = new java.io.FileWriter(options)) {
+            for (String line : lines) w.write(line + "\n");
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Vivid colours: a touch more contrast and colour in the headset (horizon-vr.txt
+     * `contrast=` and `saturation=`, read by horizon-xr's blit), off by default (1.0.2). */
+    private boolean vividOn = false;
+
+    private String colorLines() {
+        return (vividOn ? "contrast=1.08\nsaturation=1.06\n" : "contrast=1.00\nsaturation=1.00\n") + "colours=1\n"
+                + (shaderOn ? "shader=1\n" : "shader=0\n") + (bodyOn ? "body=1\n" : "body=0\n");
+    }
+
+    /** The VR shader (horizon-vr.txt `shader=`, the game's HORIZON_XR_SHADER), off by default. */
+    private boolean shaderOn = false;
+
+    /** Vivecraft's body gestures (horizon-vr.txt `body=`, the game's HORIZON_XR_BODY), on by default. */
+    private boolean bodyOn = true;
+
+    /** VR's Application SpaceWarp (horizon-vr.txt `spacewarp=`), on by default. */
+    private boolean warpOn = true;
+
+    /** VR's MSAA (horizon-vr.txt `msaa=`), on by default. */
+    private boolean msaaOn = true;
+
+    /** The headset's CPU and GPU at their highest clocks (horizon-vr.txt `boost=`). */
+    private boolean boostOn = true;
+    /** The eyes' resolution (horizon-vr.txt `scale=`). */
+    private float vrScale = 1.3f;
+
+    /** Quality's resolution to start from: 1.3x with MSAA, 1.4x without. */
+    private float qualityScale() {
+        return msaaOn ? 1.3f : 1.4f;
+    }
+
+    private void saveVr(float scale, int hz, boolean pace) {
+        try (java.io.FileWriter w = new java.io.FileWriter(vrFile())) {
+            w.write(String.format(java.util.Locale.ROOT, "mode=quality\nscale=%.2f\nhz=%d\npace=%d\nmsaa=%d\nboost=%d\nspacewarp=%d\npreset=4\n%s", scale, hz, pace ? 1 : 0, msaaOn ? 1 : 0, boostOn ? 1 : 0, warpOn ? 1 : 0, colorLines()));
+        } catch (Exception ignored) {
         }
     }
 
@@ -340,6 +1008,11 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
         microsoft.setVisibility(n.isEmpty() ? View.VISIBLE : View.GONE);
         accountChip.setText(n.isEmpty() ? Ui.t("● Без лицензии (офлайн)", "● Offline (no license)") : Ui.t("● Лицензия: ", "● Licensed: ") + n);
         accountChip.setTextColor(n.isEmpty() ? Ui.MUTED : Ui.GREEN);
+        if (homeAccount != null) {
+            homeAccount.setText(accountChip.getText());
+            homeAccount.setTextColor(n.isEmpty() ? Ui.MUTED : Ui.GREEN);
+        }
+        showHomeName();
     }
 
     /** Saves the name and arm model; false (with a message) for a bad name. */
@@ -391,9 +1064,29 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
             }
         } else if (v == play) {
             if (!saveProfile()) return;
+            // Left by an older build's "PLAY 2D": the game would start without VR.
+            new java.io.File(getFilesDir(), "launch-2d").delete();
+            // The game's files not downloaded yet (the launcher opened from the first screen,
+            // issue #5): the download screen, in a task of its own so nothing brings the
+            // launcher back over it. Started, the game found no files and went back here.
+            if (SetupActivity.nativeReady(SetupActivity.home(this)) != 1) {
+                Intent setup = new Intent(this, SetupActivity.class);
+                setup.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(setup);
+                finish();
+                return;
+            }
             Intent i = new Intent(this, HorizonActivity.class);
-            i.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-            startActivity(i);
+            // A fresh task of its own (the manifest's taskAffinity) on the headset's main
+            // display: started from this 2D panel in its task, some Horizon OS versions put the
+            // game's window on the panel's virtual display, and the VR session never got focus
+            // (a black view with the music playing). Started on display 0, as `am start` does,
+            // it gets focus. (Found by the Quest 1 fork, github.com/Bubbagum88/HorizonCraft-VR,
+            // after github.com/amwatson/2DVrHybrid.)
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            android.app.ActivityOptions options = android.app.ActivityOptions.makeBasic();
+            options.setLaunchDisplayId(android.view.Display.DEFAULT_DISPLAY);
+            startActivity(i, options.toBundle());
             finish();
         } else if (v == driver) {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -653,5 +1346,6 @@ public class ProfileActivity extends Activity implements View.OnClickListener {
             }
         }
         preview.set(skin, slim);
+        if (homeSkin != null) homeSkin.set(skin, slim);
     }
 }

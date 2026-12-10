@@ -280,7 +280,7 @@ fn bucket(quad: &[TerrainVertex; 4]) -> usize {
 /// preserves model draw order.
 #[cfg(test)]
 fn sort(solid: &mut Vec<TerrainVertex>) -> Sides {
-    sort_tinted(solid, &mut Vec::new())
+    sort_tinted(solid, &mut Vec::new(), &mut Vec::new())
 }
 
 /// `sort`, moving each quad's tint in `tints` (one per quad, or none) with it.
@@ -1151,6 +1151,12 @@ fn sort_with_compact_limit(
             sorted_looks.extend(order.iter().map(|&i| looks[i as usize]));
             looks.clear();
             looks.extend_from_slice(sorted_looks);
+        }
+        if looks.len() == quads_len {
+            let sorted_looks = &mut scratch.looks;
+            sorted_looks.clear();
+            sorted_looks.extend(keys.iter().map(|&k| looks[(k & 0xFF_FFFF) as usize]));
+            std::mem::swap(looks, sorted_looks);
         }
     }
     Sides {

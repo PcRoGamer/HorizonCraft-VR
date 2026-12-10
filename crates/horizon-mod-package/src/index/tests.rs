@@ -275,6 +275,23 @@ fn only_text_that_is_not_an_index_fails_to_load() {
 }
 
 #[test]
+fn native_mods_may_publish_as_hmod_or_hnmod() {
+    // The live registry publishes native mods as .hmod source bundles (the
+    // game reads native .hmods since #5865); older indexes used .hnmod.
+    // Either extension validates, any other does not.
+    let as_native = |file: &str| {
+        let mut index = sample();
+        index.projects[0].kind = Kind::NativeMod;
+        index.projects[0].versions[0].file.name = file.into();
+        index.check()
+    };
+    assert!(as_native("coords_hud-0.1.0.hmod").is_ok());
+    assert!(as_native("coords_hud-0.1.0.hnmod").is_ok());
+    let e = as_native("coords_hud-0.1.0.zip").unwrap_err();
+    assert!(e.contains("plain file name"), "{e}");
+}
+
+#[test]
 fn resource_packs_need_a_pack_mcmeta() {
     use std::io::Write;
     let dir = std::env::temp_dir().join(format!("horizon-index-rp-{}", std::process::id()));
@@ -553,6 +570,25 @@ fn shader_packs_pass_the_game_s_own_check() {
         pack("fn post(input: PostInput) -> vec4<f32> { return input.color }\n"),
     )
     .unwrap();
+    let experimental = dir.join("glow-0.2.hshader");
+    let files = [
+        (
+            horizon_shader_api::MANIFEST,
+            manifest.replace("api = \"0.1\"", "api = \"0.2\""),
+        ),
+        (
+            "post.wgsl",
+            "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n".into(),
+        ),
+    ]
+    .map(|(n, t)| (n.to_owned(), t.into_bytes()))
+    .into();
+    let bytes = horizon_shader_api::Pack::from_files(files)
+        .unwrap()
+        .package()
+        .unwrap();
+    std::fs::write(&experimental, bytes).unwrap();
+    let experimental = inspect(&Kind::Shader, &experimental).unwrap();
     let facts = inspect(&Kind::Shader, &good);
     let refused = inspect(&Kind::Shader, &bad).unwrap_err();
     let not_a_pack = inspect(&Kind::Shader, &fixtures().join("cozy-1.0.0.hpack")).unwrap_err();
@@ -567,6 +603,7 @@ fn shader_packs_pass_the_game_s_own_check() {
         (Some("glow"), Some("1.0.0"), "0.2")
     );
     assert!(refused.contains("post.wgsl:1:"), "{refused}");
+    assert_eq!(experimental.api, "0.2");
     assert!(
         not_a_pack.contains(horizon_shader_api::MANIFEST),
         "{not_a_pack}"

@@ -15,7 +15,8 @@ impl Game<'_> {
     fn remote_use_inner(&mut self, attempt: mod_api::InteractionAttempt) {
         // Minecraft.startUseItem returns before resetting rightClickDelay
         // while a survival block break is active.
-        if self.remote.as_ref().is_some_and(|r| r.is_destroying) {
+        // VR: a crack kept between blows does not stop the other hand from using.
+        if self.remote.as_ref().is_some_and(|r| r.is_destroying) && !Self::vr_mining_held() {
             return;
         }
         self.use_delay = 4;
@@ -213,7 +214,7 @@ impl Game<'_> {
             // `stopDestroyBlock` returns at once for a break that is not running: a pick that
             // missed once a break stopped ends nothing, so the dig's accumulated progress stays
             // and goes on growing on the jumps that follow (arismoko/horizon#4124).
-            if self.stop_remote_mining() {
+            if !Self::vr_mining_held() && self.stop_remote_mining() {
                 self.mining = None;
             }
         }
