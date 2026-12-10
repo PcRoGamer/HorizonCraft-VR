@@ -51,6 +51,17 @@ pub enum Blend {
     /// Linear light: glass, water and smoke blend as light does.
     Linear,
 }
+
+/// `[frame] fog` (0.2): who fogs the scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameFog {
+    /// Horizon applies its fog after the material stage (the default).
+    #[default]
+    Engine,
+    /// The pack fogs its own stages (it paints the haze itself), so
+    /// Horizon skips its fog there.
+    Pack,
+}
 /// Full-screen passes a pack may chain.
 pub const MAX_POST_PASSES: usize = 12;
 /// Options a pack may declare.
@@ -98,6 +109,8 @@ pub struct Manifest {
     pub tonemap: Option<Stage>,
     /// 0.2: `[frame] blend`.
     pub blend: Blend,
+    /// 0.2: `[frame] fog`.
+    pub frame_fog: FrameFog,
     pub options: Vec<PackOption>,
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
@@ -519,6 +532,7 @@ struct RawOption {
 #[serde(deny_unknown_fields)]
 struct RawFrame {
     blend: Option<String>,
+    fog: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -630,6 +644,11 @@ impl Manifest {
             None | Some("gamma") => Blend::Gamma,
             Some("linear") => Blend::Linear,
             Some(b) => return Err(err(format!("frame.blend {b:?}: gamma or linear"))),
+        };
+        let frame_fog = match raw.frame.as_ref().and_then(|f| f.fog.as_deref()) {
+            None | Some("engine") => FrameFog::Engine,
+            Some("pack") => FrameFog::Pack,
+            Some(f) => return Err(err(format!("frame.fog {f:?}: pack or engine"))),
         };
         let id_ok = (1..=64).contains(&raw.id.len())
             && raw
@@ -1020,6 +1039,7 @@ impl Manifest {
             post: raw.post,
             tonemap: raw.tonemap,
             blend,
+            frame_fog,
             options,
             pages,
             tags: raw.tags,
@@ -1446,5 +1466,29 @@ impl OptionKind {
             OptionKind::Int { default, .. } => f64::from(default),
             OptionKind::Choice { default, .. } => f64::from(default),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack(frame: &str) -> String {
+        format!(
+            "schema = 1\nid = \"test_pack\"\nname = \"Test\"\nversion = \"1\"\napi = \"0.2\"\n{frame}\n[material]\nfile = \"material.wgsl\"\n"
+        )
+    }
+
+    #[test]
+    fn frame_fog_pack_parses_and_defaults_to_engine() {
+        // Live registry packs (lumina, vanilla_horizon, ...) declare this.
+        let m = Manifest::parse(&pack("[frame]\nfog = \"pack\"")).unwrap();
+        assert_eq!(m.frame_fog, FrameFog::Pack);
+        let m = Manifest::parse(&pack("")).unwrap();
+        assert_eq!(m.frame_fog, FrameFog::Engine);
+        let m = Manifest::parse(&pack("[frame]\nfog = \"engine\"\nblend = \"linear\"")).unwrap();
+        assert_eq!(m.frame_fog, FrameFog::Engine);
+        assert_eq!(m.blend, Blend::Linear);
+        assert!(Manifest::parse(&pack("[frame]\nfog = \"bogus\"")).is_err());
     }
 }
