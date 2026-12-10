@@ -27,10 +27,12 @@ impl Game<'_> {
     }
 
     /// What follows the frame's render: the cursor icon, a mod's replay open, close or seek
-    /// (`native_replay_requests`), then a mod's `disconnect` (below).
-    pub(in crate::game) fn native_frame_end(&mut self) -> Result<()> {
+    /// (`native_replay_requests`), each SDK mod's frame (`sdk_frame`), then a mod's
+    /// `disconnect` (below).
+    pub(in crate::game) fn native_frame_end(&mut self, elapsed: std::time::Duration) -> Result<()> {
         horizon_client::spans::time("pr_cursor", || self.apply_cursor_icon());
         self.native_replay_requests();
+        self.sdk_frame(elapsed);
         self.native_leave_if_asked()
     }
 

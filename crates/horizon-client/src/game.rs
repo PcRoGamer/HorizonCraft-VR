@@ -11138,7 +11138,7 @@ impl Game<'_> {
                         self.render_and_flip(elapsed)?
                     };
                     if !exporting || rendered {
-                        self.native_frame_end()?;
+                        self.native_frame_end(elapsed)?;
                     }
                     // The frame's spans, taken every frame they are recorded so they never
                     // pile up: the slow-frame line's.

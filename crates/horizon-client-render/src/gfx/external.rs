@@ -301,6 +301,18 @@ pub struct ShadowDraws<'a> {
     pub timing: Option<&'a mut PassTiming>,
     /// What the light sees, when the frame asked for a shadow view.
     pub lists: Option<ShadowLists<'a>>,
+    /// Direction toward the light this frame (`ShadowView::light`): the sun by day, the moon
+    /// by night, with the pack's tilt. A pipeline reusing its last shadow map keys on it.
+    pub sun_dir: [f32; 3],
+    /// The camera's world position this frame (`Frame::camera`), for the same key.
+    pub camera: [f32; 3],
+    /// `Frame::shadow_cache`: the player opted in to reusing the last shadow map.
+    pub shadow_cache: bool,
+    /// `Frame::shadow_scene_revision`: block edits and chunk membership, for the same key.
+    pub shadow_scene_revision: (u64, u64),
+    /// `Frame::ticks`: the game tick, bounding how long a cached map can hide animation the
+    /// draw lists don't count (a pack's vertex stage moving casters between revisions).
+    pub ticks: u64,
 }
 
 /// The renderer's lists of what the light sees, and what they draw from.
@@ -345,11 +357,21 @@ pub struct TerrainLayers<'a> {
     /// `solid` for the split's opaque phase: the entry without the cutout discard, so a
     /// tiled GPU keeps its hidden-surface removal on opaque terrain.
     pub solid_opaque: &'a wgpu::RenderPipeline,
+    /// `solid_opaque` after its depth pre-pass (`depth_opaque`): testing equal to it and
+    /// not writing, so the opaque phase shades each pixel once.
+    pub solid_opaque_eq: &'a wgpu::RenderPipeline,
+    /// The opaque phase's depth pre-pass for the instanced draws (the depth entries'
+    /// texture-alpha cuts): drawn over the solid draws before `solid_opaque_eq`.
+    pub depth_opaque: &'a wgpu::RenderPipeline,
     pub translucent: &'a wgpu::RenderPipeline,
     /// The solid and translucent layers for the flat draws, where those run.
     pub flat: Option<&'a (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// `flat`'s solid pipeline for the split's opaque phase, as `solid_opaque`.
     pub flat_opaque: Option<&'a wgpu::RenderPipeline>,
+    /// `flat_opaque` after its depth pre-pass, as `solid_opaque_eq`.
+    pub flat_opaque_eq: Option<&'a wgpu::RenderPipeline>,
+    /// `depth_opaque` for the flat draws, where they run.
+    pub depth_opaque_flat: Option<&'a wgpu::RenderPipeline>,
     /// The layer of its grid of the solid terrain near the camera, where it draws one
     /// (`ExternalPipeline::draw_displaced`).
     pub displaced: Option<&'a wgpu::RenderPipeline>,

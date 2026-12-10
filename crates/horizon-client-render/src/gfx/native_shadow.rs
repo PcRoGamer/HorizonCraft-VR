@@ -9,7 +9,7 @@
 use horizon_shader_api::{Frame as FrameInputs, manifest::Shadow as Settings, stages::GROUP};
 use horizon_shaders::Shadow;
 
-use super::external::ShadowDraws;
+use super::external::{ShadowDraws, ShadowLists};
 use super::native_material::TerrainShape;
 use super::wgsl_prefix::{TERRAIN, prefixed, section};
 
@@ -394,6 +394,10 @@ pub struct NativeShadow {
     pub group: wgpu::BindGroup,
     /// `[displacement]`'s grid (gfx/displace.rs's shadow list).
     pub displaced: Option<wgpu::RenderPipeline>,
+    /// The key of the solid shadow map's last drawn frame (`shadow_key`), while its texture
+    /// still holds that frame: a hit redraws only the translucent pass over a copy of it. A
+    /// pack reload builds a new `NativeShadow` (and map), so this resets with them.
+    cached: Option<u64>,
 }
 
 /// The entity draw's shader. Like the terrain's (`shader_source`), it declares `Frame` without
@@ -771,8 +775,58 @@ impl NativeShadow {
             entity,
             group,
             displaced,
+            cached: None,
         })
     }
+}
+
+/// The key of a solid shadow map: everything the solid pass reads besides the casters'
+/// vertices, so a frame whose key matches the last drawn one's would draw the same texels.
+/// The light is quantized to 1/512 of a component (a texel's worth of sun movement at the
+/// map's edge moves a component by less; crossing a boundary only costs a redraw) and the
+/// camera to the 0.25-block cell it falls in per axis — finer than the shadow camera's own
+/// 8-block snap (`SNAP`), so a hit's shadow camera is the one that drew the map. The scene
+/// revision and tick bound what the draw lists don't count: a block edit that keeps every
+/// count, and a vertex stage animating casters within one revision (the pack_post cache's
+/// compromise, there too keyed on `ticks`). FNV-1a: stable within a run, which is all a
+/// key held beside its texture needs.
+fn shadow_key(
+    sun_dir: [f32; 3],
+    camera: [f32; 3],
+    lists: &ShadowLists<'_>,
+    scene_revision: (u64, u64),
+    ticks: u64,
+    map_width: u32,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for component in sun_dir {
+        mix((component * 512.0).round() as i64 as u64);
+    }
+    for component in camera {
+        mix((component / 0.25).floor() as i64 as u64);
+    }
+    for draw in lists.draws {
+        mix(u64::from(draw));
+    }
+    mix(u64::from(lists.flat_frame));
+    mix(u64::from(lists.entity_quads));
+    mix(u64::from(lists.shadow_only_quads));
+    mix(u64::from(lists.outline_base));
+    mix(lists.sections.pages.len() as u64);
+    mix(lists.sections.draws.len() as u64);
+    if let Some(flat) = lists.sections.flat {
+        mix(flat.shadow_calls[0] as u64);
+        mix(flat.shadow_calls[1] as u64);
+    }
+    mix(scene_revision.0);
+    mix(scene_revision.1);
+    mix(ticks);
+    mix(u64::from(map_width));
+    hash
 }
 
 impl super::native_pack::NativePack {
@@ -790,44 +844,94 @@ impl super::native_pack::NativePack {
             encoder,
             mut timing,
             lists,
+            sun_dir,
+            camera,
+            shadow_cache,
+            shadow_scene_revision,
+            ticks,
         } = draws;
-        self.frame.shadow_map.clear_blank(encoder);
+        // The solid map's key, before anything is cleared: on a hit the texture still holds
+        // the frame it keys, so the solid pass (and its clear) can be skipped outright. Only
+        // a frame with no entity casters and no displaced grid may hit: entities move between
+        // revisions and would both freeze and burn their old depth into the cached map (their
+        // pass loads into it), and the grid's picks follow the camera past a 0.25 cell. The
+        // translucent pass still redraws on a hit (`begin_translucent` copies the cached
+        // solid depth and clears the colour itself), so geometry a pack's vertex stage
+        // animates there — water waves — never freezes; the tick in the key bounds the same
+        // animation on solid casters, as the pack_post cache's does.
+        let key = match (&lists, &self.shadow) {
+            (Some(lists), Some(shadow))
+                if shadow_cache
+                    && lists.entity_quads == 0
+                    && lists.shadow_only_quads == 0
+                    && shadow.displaced.is_none() =>
+            {
+                Some(shadow_key(
+                    sun_dir,
+                    camera,
+                    lists,
+                    shadow_scene_revision,
+                    ticks,
+                    self.frame.shadow_map.depth.size().width,
+                ))
+            }
+            _ => None,
+        };
+        let hit = key.is_some_and(|key| {
+            self.shadow
+                .as_ref()
+                .is_some_and(|shadow| shadow.cached == Some(key))
+        });
+        if lists.is_none() || self.shadow.is_none() {
+            // No shadow view this frame: a later hit must not trust a map from before it.
+            if let Some(shadow) = &mut self.shadow {
+                shadow.cached = None;
+            }
+            self.frame.shadow_map.clear_blank(encoder);
+            return;
+        }
+        if !hit {
+            self.frame.shadow_map.clear_blank(encoder);
+        }
         let (Some(lists), Some(shadow)) = (lists, &self.shadow) else {
             return;
         };
         let map = &self.frame.shadow_map;
         let sections = &lists.sections;
         let [first, solid, translucent] = lists.draws;
-        let mut pass = map.begin(encoder, "Native shader pack shadow", timing.as_deref_mut());
-        pass.set_bind_group(0, lists.group, &[]);
-        pass.set_bind_group(GROUP, &shadow.group, &[]);
-        if lists.flat_frame
-            && let Some(flat) = sections.flat
-            && let Some(pipeline) = &shadow.flat
-        {
-            pass.set_pipeline(pipeline);
-            let [first, translucent] = flat.shadow_calls;
-            flat.draw(
-                &mut pass,
-                &flat.calls[first..translucent],
-                sections.flat_vertices(),
-            );
-        } else if !lists.flat_frame {
-            pass.set_pipeline(&shadow.solid);
-            pass.set_index_buffer(sections.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.set_vertex_buffer(1, lists.instances.slice(..));
-            let pulled = sections.flat.is_some();
-            sections.draw(&mut pass, lists.indirect, 0, first, solid, pulled);
+        if !hit {
+            let mut pass =
+                map.begin(encoder, "Native shader pack shadow", timing.as_deref_mut());
+            pass.set_bind_group(0, lists.group, &[]);
+            pass.set_bind_group(GROUP, &shadow.group, &[]);
+            if lists.flat_frame
+                && let Some(flat) = sections.flat
+                && let Some(pipeline) = &shadow.flat
+            {
+                pass.set_pipeline(pipeline);
+                let [first, translucent] = flat.shadow_calls;
+                flat.draw(
+                    &mut pass,
+                    &flat.calls[first..translucent],
+                    sections.flat_vertices(),
+                );
+            } else if !lists.flat_frame {
+                pass.set_pipeline(&shadow.solid);
+                pass.set_index_buffer(sections.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_vertex_buffer(1, lists.instances.slice(..));
+                let pulled = sections.flat.is_some();
+                sections.draw(&mut pass, lists.indirect, 0, first, solid, pulled);
+            }
+            // `[displacement]`'s grid casts in place of the flat quads it took over.
+            if let Some((d, picks, pipeline)) = self
+                .displacement
+                .as_ref()
+                .and_then(|d| Some((d, d.shadow.as_ref()?, shadow.displaced.as_ref()?)))
+            {
+                d.draw(&mut pass, picks, pipeline);
+            }
+            drop(pass);
         }
-        // `[displacement]`'s grid casts in place of the flat quads it took over.
-        if let Some((d, picks, pipeline)) = self
-            .displacement
-            .as_ref()
-            .and_then(|d| Some((d, d.shadow.as_ref()?, shadow.displaced.as_ref()?)))
-        {
-            d.draw(&mut pass, picks, pipeline);
-        }
-        drop(pass);
         let mut pass =
             map.begin_translucent(encoder, "Native shader pack translucent shadow", timing);
         pass.set_bind_group(0, lists.group, &[]);
@@ -869,6 +973,11 @@ impl super::native_pack::NativePack {
             // Before the GPU-posed outlines (`EntityBatch::append_shadow_only`).
             let first = lists.outline_base - shadow_only * 4;
             pass.draw_indexed(0..shadow_only * 6, first as i32, 0..1);
+        }
+        // The map now holds this frame's solid casters under `key` (none, when this frame
+        // could not be cached: the next frame redraws). On a hit this rewrites the same key.
+        if let Some(shadow) = &mut self.shadow {
+            shadow.cached = key;
         }
     }
 }

@@ -410,18 +410,37 @@ pub struct MaterialPipelines {
     /// `solid` for the split's opaque phase: the entry without the cutout discard
     /// (`horizon_material_fs_opaque`), so a tiled GPU keeps its hidden-surface removal.
     pub solid_opaque: wgpu::RenderPipeline,
+    /// `solid_opaque` after the opaque phase's depth pre-pass (`depth_solid`): testing equal
+    /// to the depth it wrote and writing none themselves, so the material shades each pixel
+    /// once (see `depth`).
+    pub solid_opaque_eq: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
     pub flat: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
     /// `flat`'s solid pipeline for the split's opaque phase, as `solid_opaque`.
     pub flat_opaque: Option<wgpu::RenderPipeline>,
+    /// `flat_opaque` after the opaque phase's depth pre-pass, as `solid_opaque_eq`.
+    pub flat_opaque_eq: Option<wgpu::RenderPipeline>,
     /// `solid` and the flat solid pipeline at four samples, for 4x MSAA; none with
     /// `[displacement]`, which keeps its single-sample path.
     pub msaa: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
     /// `[displacement]`'s grid of the solid terrain near the camera (gfx/displace.rs).
     pub displaced: Option<wgpu::RenderPipeline>,
+    /// The opaque phase's depth pre-pass, built whether or not `depth` is: `solid`'s draws
+    /// with the depth entry (`horizon_material_fs_depth`: the texture's alpha cut, which
+    /// opaque quads pass by construction, and `[displacement]`'s grid), writing depth and no
+    /// colour, so `solid_opaque_eq`/`flat_opaque_eq` shade each pixel once.
+    pub depth_solid: wgpu::RenderPipeline,
+    /// `depth_solid` for the flat draws, where they run.
+    pub depth_flat: Option<wgpu::RenderPipeline>,
+    /// `depth_solid` at four samples (`horizon_material_fs_depth_msaa`), where `msaa` built;
+    /// none without 4x MSAA or with `[displacement]`, as `msaa`.
+    pub depth_msaa_solid: Option<wgpu::RenderPipeline>,
+    /// `depth_msaa_solid` for the flat draws, where they run and `msaa` built.
+    pub depth_msaa_flat: Option<wgpu::RenderPipeline>,
     /// The solid terrain's depth pre-pass, where it has one: `solid`, the flat solid pipeline
     /// and `msaa`'s then test depth equal to what it wrote and don't write it themselves, so
-    /// the material shades each pixel once, not once a layer of terrain behind it.
+    /// the material shades each pixel once, not once a layer of terrain behind it. Its
+    /// pipelines are clones of `depth_solid`/`depth_flat` and `depth_msaa_*` above.
     pub depth: Option<DepthPipelines>,
 }
 
@@ -991,6 +1010,19 @@ impl NativeMaterial {
             };
         let solid = solid_with("horizon_material_fs_solid", 1, shaded);
         let solid_opaque = solid_with("horizon_material_fs_opaque", 1, shaded);
+        // The opaque phase after its depth pre-pass: equal to `depth_solid`'s write, writing
+        // none. Already `solid_opaque`'s mode under `coverage = engine`, so clone it there.
+        let solid_opaque_eq = if shaded == Depth::Equal {
+            solid_opaque.clone()
+        } else {
+            solid_with("horizon_material_fs_opaque", 1, Depth::Equal)
+        };
+        // The opaque phase's depth pre-pass, built also for `coverage = pack`, where
+        // `DepthPipelines` is none: opaque quads never discard in its entry.
+        let depth_solid = solid_with("horizon_material_fs_depth", 1, Depth::Write);
+        let depth_flat = paged
+            .as_ref()
+            .map(|layout| flat_with(layout, "horizon_material_fs_depth", 1, Depth::Write));
         let translucent = pipeline(
             &instanced,
             "horizon_material_vs",
@@ -1018,6 +1050,13 @@ impl NativeMaterial {
         let flat_opaque = paged
             .as_ref()
             .map(|layout| flat_with(layout, "horizon_material_fs_opaque", 1, shaded));
+        let flat_opaque_eq = match (&flat_opaque, shaded) {
+            (Some(built), Depth::Equal) => Some(built.clone()),
+            (Some(_), Depth::Write) => paged
+                .as_ref()
+                .map(|layout| flat_with(layout, "horizon_material_fs_opaque", 1, Depth::Equal)),
+            (None, _) => None,
+        };
         // A driver that refuses them costs the pack 4x MSAA, not its load.
         let msaa_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let msaa_internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -1029,7 +1068,9 @@ impl NativeMaterial {
         };
         let msaa = (shape.msaa && displaced.is_none()).then(|| {
             let colour = msaa_with("horizon_material_fs_msaa", shaded);
-            let depth = prepass.then(|| msaa_with("horizon_material_fs_depth_msaa", Depth::Write));
+            // Built also for `coverage = pack`, for the opaque phase's pre-pass
+            // (`depth_msaa_*`); `DepthPipelines::msaa` still takes it only under `prepass`.
+            let depth = msaa_with("horizon_material_fs_depth_msaa", Depth::Write);
             (colour, depth)
         });
         let msaa_internal = pollster::block_on(msaa_internal.pop());
@@ -1043,7 +1084,10 @@ impl NativeMaterial {
             }
             None => msaa,
         };
-        let (msaa, msaa_depth) = msaa.map_or((None, None), |(shaded, depth)| (Some(shaded), depth));
+        let (msaa, msaa_depth) =
+            msaa.map_or((None, None), |(shaded, depth)| (Some(shaded), Some(depth)));
+        let depth_msaa_solid = msaa_depth.as_ref().map(|(solid, _)| solid.clone());
+        let depth_msaa_flat = msaa_depth.as_ref().and_then(|(_, flat)| flat.clone());
         // The grid's corners come from its group 1, not from vertex buffers.
         let displaced = displaced.map(|d| {
             pipeline(
@@ -1056,20 +1100,29 @@ impl NativeMaterial {
                 Depth::Write,
             )
         });
-        let depth = prepass.then(|| DepthPipelines {
-            solid: solid_with("horizon_material_fs_depth", 1, Depth::Write),
-            flat: (paged.as_ref())
-                .map(|layout| flat_with(layout, "horizon_material_fs_depth", 1, Depth::Write)),
-            msaa: msaa_depth,
-        });
+        let depth = if prepass {
+            Some(DepthPipelines {
+                solid: depth_solid.clone(),
+                flat: depth_flat.clone(),
+                msaa: msaa_depth,
+            })
+        } else {
+            None
+        };
         Ok(MaterialPipelines {
             solid,
             solid_opaque,
+            solid_opaque_eq,
             translucent,
             flat,
             flat_opaque,
+            flat_opaque_eq,
             msaa,
             displaced,
+            depth_solid,
+            depth_flat,
+            depth_msaa_solid,
+            depth_msaa_flat,
             depth,
         })
     }
@@ -1131,9 +1184,13 @@ impl super::native_pack::NativePack {
         Some(TerrainLayers {
             solid: &pipelines.solid,
             solid_opaque: &pipelines.solid_opaque,
+            solid_opaque_eq: &pipelines.solid_opaque_eq,
+            depth_opaque: &pipelines.depth_solid,
             translucent: &pipelines.translucent,
             flat: pipelines.flat.as_ref(),
             flat_opaque: pipelines.flat_opaque.as_ref(),
+            flat_opaque_eq: pipelines.flat_opaque_eq.as_ref(),
+            depth_opaque_flat: pipelines.depth_flat.as_ref(),
             displaced: (pipelines.displaced.as_ref()).filter(|_| self.displacement.is_some()),
             msaa: pipelines.msaa.as_ref(),
             depth: pipelines

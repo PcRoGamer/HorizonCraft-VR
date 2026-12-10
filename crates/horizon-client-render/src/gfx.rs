@@ -6623,20 +6623,9 @@ impl Renderer {
     ) {
         self.draw_sections_from(pass, indirect, base, first, count, false);
     }
-    /// `draw_sections` through the solid pipelines that read the arena page themselves
-    /// (`vs_section`): each page's group is bound as their group 1.
-    fn draw_solid_sections(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        indirect: &wgpu::Buffer,
-        base: u32,
-        first: u32,
-        count: u32,
-    ) {
-        self.draw_sections_from(pass, indirect, base, first, count, self.flat.is_some());
-    }
     /// Whether `translucent` reads the arena page itself (`translucent_pulled`): its draws
-    /// then bind each page's group, as `draw_solid_sections` does.
+    /// then bind each page's group, as the solid draws do (`SectionLists::draw_paged`
+    /// with `pulled`).
     fn translucent_pulled(&self) -> bool {
         translucent_pulled(&self.info, self.multi_draw, self.flat.is_some())
     }
@@ -6661,6 +6650,16 @@ impl Renderer {
             looks: self.look_groups.as_ref(),
         };
         lists.draw(pass, indirect, base, first, count, pulled);
+    }
+    fn draw_solid_sections(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        indirect: &wgpu::Buffer,
+        base: u32,
+        first: u32,
+        count: u32,
+    ) {
+        self.draw_sections_from(pass, indirect, base, first, count, self.flat.is_some());
     }
     fn release_section(&mut self, key: SectionKey) {
         if let Some(s) = self.sections.remove(key) {
@@ -9930,6 +9929,9 @@ impl Renderer {
         let mirror_low = mirror_plane
             .zip(eye)
             .map(|(plane, eye)| 2.0 * (plane - frame.camera.y as f32) - eye.y);
+        // The mirror eye straight below the real one (`mirror_low` is its
+        // camera-relative y; the plane itself is world y, `facing_runs_from`'s
+        // `low` camera-relative, as the main walk passes it).
         let culling = !frame.title && frame.cave_culling;
         if culling {
             crate::spans::time("occlusion", || {
@@ -12025,6 +12027,15 @@ impl Renderer {
                 encoder: &mut encoder,
                 timing: self.own_timing.as_mut(),
                 lists,
+                // The light the shadow view culls by (sun by day, moon by night, with the
+                // pack's tilt), else the shadow cache's key has nothing to hold.
+                sun_dir: shadow_view
+                    .as_ref()
+                    .map_or([0.0, 1.0, 0.0], |view| view.light.to_array()),
+                camera: frame.camera.to_array().map(|c| c as f32),
+                shadow_cache: frame.shadow_cache,
+                shadow_scene_revision: frame.shadow_scene_revision,
+                ticks: frame.ticks,
             });
             let scene = self.ray_scene.as_ref().and_then(|s| s.traced(frame.camera));
             native.before_world(&self.device, &mut encoder, scene.as_ref());
