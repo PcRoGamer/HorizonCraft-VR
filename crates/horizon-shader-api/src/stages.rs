@@ -530,7 +530,7 @@ const MATERIAL_ENTRIES: &str = material_entries!(
 /// (`[frame] blend = "gamma"`; under `"linear"` the renderer stores it as it is).
 const MATERIAL_ENTRIES_0_2: &str = material_entries!(
     "    let horizon_shaded = horizon_decode_rgba(in.tint);
-    let input = MaterialInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint), in.light,
+    let input = MaterialInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint), 1.0, 1.0, in.light,
         horizon_decode(in.lightmap), in.world, in.uv, in.translucent != 0u, in.tags, in.material,
         in.position.xy / frame.resolution, in.face, fluid, in.emission, normal, tangent, vec3<f32>(0.0), 0.0@shaded_tint@);
 ",
@@ -581,7 +581,7 @@ const VERTEX_ENTRIES_0_2: &str = "\
     @location(3) tint: vec4<f32>, @location(4) material: u32, @location(5) flags: u32,
 ) -> @builtin(position) vec4<f32> {
     let horizon_shaded = horizon_decode_rgba(tint);
-    let input = VertexInput(position, uv, material, light, horizon_decode_rgba(tint), flags & 7u, flags >> 31u@shaded_tint@);
+    let input = VertexInput(position, uv, material, light, horizon_decode_rgba(tint), 1.0, 1.0, flags & 7u, flags >> 31u@shaded_tint@);
     return frame.projection * frame.view * vec4<f32>(vertex(input), 1.0);
 }
 ";
@@ -759,18 +759,28 @@ impl StageKind {
             ),
         };
         out += &Frame::line(api).wgsl();
+        let input_struct = match (self, api) {
+            (StageKind::Material, Api::V0_2) => &crate::inputs::MATERIAL_INPUT_0_2,
+            (StageKind::Vertex, Api::V0_2) => &crate::inputs::VERTEX_INPUT_0_2,
+            _ => self.input(),
+        };
         out += &if shaded && matches!(self, StageKind::Material | StageKind::Vertex) {
-            crate::inputs::shaded(self.input(), true)
+            crate::inputs::shaded(input_struct, true)
         } else {
-            self.input().wgsl()
+            input_struct.wgsl()
         };
         if self == StageKind::Material {
             out += &SURFACE.wgsl();
             // The vertex stage's file joins the material's module (`compose`).
-            out += &if shaded {
-                crate::inputs::shaded(&VERTEX_INPUT, true)
+            let vertex_struct = if api == Api::V0_2 {
+                &crate::inputs::VERTEX_INPUT_0_2
             } else {
-                VERTEX_INPUT.wgsl()
+                &VERTEX_INPUT
+            };
+            out += &if shaded {
+                crate::inputs::shaded(vertex_struct, true)
+            } else {
+                vertex_struct.wgsl()
             };
             out += &DISPLACEMENT_INPUT.wgsl();
         }

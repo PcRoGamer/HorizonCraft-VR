@@ -525,6 +525,10 @@ fn shader_source(
             ""
         },
     )
+    .replace(
+        "@shade_ao@",
+        if api == Api::V0_2 { ", 1.0, 1.0" } else { "" },
+    )
 }
 
 impl NativeShadow {

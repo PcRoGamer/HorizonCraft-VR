@@ -164,7 +164,7 @@ fn horizon_material_color(in: HorizonMaterialOut, translucent: bool) -> vec4<f32
     let tangent = horizon_material_tangent(in.base, in.uv, normal);
     let horizon_shaded = vec4(horizon_line_in(in.tint.rgb), in.tint.a);
     let out = material(MaterialInput(vec4(horizon_line_in(albedo.rgb), albedo.a),
-        vec4(horizon_line_in(in.tint.rgb), in.tint.a), in.light, horizon_line_in(in.lightmap),
+        vec4(horizon_line_in(in.tint.rgb), in.tint.a)@shade_ao@, in.light, horizon_line_in(in.lightmap),
         in.position, in.uv, translucent, horizon_sprite_tags(in.layer & 0x7fffu),
         horizon_sprite_material(in.layer & 0x7fffu), in.clip.xy / frame.resolution,
         in.face, fluid, in.emission, normal, tangent,
@@ -336,7 +336,7 @@ fn horizon_material_displace(pos: vec3<f32>, uv: vec2<f32>, layer: u32, color: v
     let lit = min(vec2(f32(light.y), f32(light.x)) / 240.0, vec2(1.0));
     let horizon_shaded = vec4(horizon_line_in(color.rgb), 1.0);
     return vertex(VertexInput(pos, uv, horizon_sprite_material(layer & 0x7fffu), lit,
-        vec4(horizon_line_in(color.rgb), 1.0), select(0u, high & 7u, fluid), u32(fluid)@shaded_tint@));
+        vec4(horizon_line_in(color.rgb), 1.0)@shade_ao@, select(0u, high & 7u, fluid), u32(fluid)@shaded_tint@));
 }
 ";
 
@@ -378,6 +378,14 @@ fn shader_source(
     .replace(
         "@shaded_tint@",
         if shaded { ", horizon_shaded" } else { "" },
+    )
+    .replace(
+        "@shade_ao@",
+        if api == horizon_shader_api::Api::V0_2 {
+            ", 1.0, 1.0"
+        } else {
+            ""
+        },
     )
 }
 
