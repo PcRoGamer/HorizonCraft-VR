@@ -271,9 +271,9 @@ impl Game<'_> {
         // Controllers off: the touch controls still drive the virtual pad, and
         // its buttons go through the same edge handling as a real pad's.
         // VR has no touch controls: the Touch controllers are the pad, whatever the setting.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "windows"))]
         let vr = horizon_xr::active();
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
         let vr = false;
         let touch_only = !self.settings.controller.enabled && !vr;
         if touch_only {
@@ -292,7 +292,12 @@ impl Game<'_> {
         } else {
             match self.pad.feed {
                 Some(state) => state,
-                None => self.pad.read(),
+                None => {
+                    let pad = self.pad.read();
+                    #[cfg(target_os = "windows")]
+                    let pad = crate::game::android_input::merge_xr_pad(pad);
+                    pad
+                }
             }
         };
         // A Nintendo pad going by its letters is read that way: its own, or the one

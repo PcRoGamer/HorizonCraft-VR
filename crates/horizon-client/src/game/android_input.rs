@@ -16,14 +16,21 @@ static TOUCHING: [std::sync::atomic::AtomicBool; 2] =
     [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
 /// Where a touch's use aims (yaw, pitch) while its click goes through (`xr_left_use`).
 static TOUCH_AIM: Mutex<Option<(f32, f32, std::time::Instant)>> = Mutex::new(None);
+#[cfg(target_os = "android")]
 use winit::platform::android::activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction};
 
 /// `InputDevice.SOURCE_*` bits.
+#[cfg(target_os = "android")]
 const SOURCE_KEYBOARD: u32 = 0x0000_0101;
+#[cfg(target_os = "android")]
 const SOURCE_DPAD: u32 = 0x0000_0201;
+#[cfg(target_os = "android")]
 const SOURCE_GAMEPAD: u32 = 0x0000_0401;
+#[cfg(target_os = "android")]
 const SOURCE_JOYSTICK: u32 = 0x0100_0010;
+#[cfg(target_os = "android")]
 const SOURCE_MOUSE: u32 = 0x0000_2002;
+#[cfg(target_os = "android")]
 const SOURCE_MOUSE_RELATIVE: u32 = 0x0002_0004;
 
 /// What the game thread gets from a mouse.
@@ -90,11 +97,30 @@ fn shared() -> std::sync::MutexGuard<'static, Shared> {
 }
 
 /// Route input events through [`filter`]; called once before the event loop starts.
+#[cfg(target_os = "android")]
 pub(super) fn install() {
     winit::platform::android::set_input_filter(filter);
 }
 
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub(super) fn install() {}
+
+/// Merge VR Touch controller state onto an existing hardware `PadState` (used on Windows).
+#[allow(dead_code)]
+pub(super) fn merge_xr_pad(pad: PadState) -> PadState {
+    let pad = match horizon_xr::pad() {
+        Some(touch) => with_touch_controllers(pad, touch),
+        None => pad,
+    };
+    if pad.buttons != 0 || pad.left != [0.0; 2] || pad.right != [0.0; 2] || pad.triggers != [0.0; 2] {
+        horizon_xr::note_input(horizon_xr::InputKind::PadHeld);
+    }
+    pad
+}
+
 /// The controller as the game reads it.
+#[allow(dead_code)]
 pub(super) fn pad_state() -> PadState {
     let s = shared();
     let right = if s.rx_ry_stick { s.rx_ry } else { s.z_rz };
@@ -197,6 +223,7 @@ fn with_touch_controllers(mut pad: PadState, touch: horizon_xr::Pad) -> PadState
 }
 
 /// Everything let go (the app went to the background, a controller went away).
+#[allow(dead_code)]
 pub(super) fn reset() {
     let mut s = shared();
     s.keys = 0;
@@ -327,6 +354,7 @@ static THROWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// VR: food or a potion is held at the mouth (the use button held by the gesture).
 static EATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(target_os = "android")]
 fn has(source: u32, bits: u32) -> bool {
     source & bits == bits
 }
@@ -334,6 +362,7 @@ fn has(source: u32, bits: u32) -> bool {
 /// The controller button an Android key code stands for. BUTTON_1..12 are
 /// DirectInput controllers without a key layout, in the usual order
 /// (1 X, 2 A, 3 B, 4 Y, 5 L1, 6 R1, 7 L2, 8 R2, 9 select, 10 start, 11 L3, 12 R3).
+#[cfg(target_os = "android")]
 fn pad_button(code: Keycode) -> Option<Button> {
     Some(match code {
         Keycode::ButtonA | Keycode::Button2 => Button::South,
@@ -358,6 +387,7 @@ fn pad_button(code: Keycode) -> Option<Button> {
     })
 }
 
+#[cfg(target_os = "android")]
 fn is_gamepad_key(code: Keycode) -> bool {
     matches!(
         code,
@@ -389,6 +419,7 @@ fn is_gamepad_key(code: Keycode) -> bool {
 }
 
 /// Every input event, before winit: `true` takes it.
+#[cfg(target_os = "android")]
 fn filter(event: &InputEvent<'_>) -> bool {
     match event {
         InputEvent::KeyEvent(key) => {
@@ -1674,10 +1705,13 @@ impl super::Game<'_> {
             self.modifiers = winit::keyboard::ModifiersState::empty();
         }
         // The pointer is captured for turning the view, and let go in menus.
-        let capture = self.touch.mouse && self.focused && self.player.is_some() && !self.pad_in_menu();
-        if self.touch.pointer_captured != Some(capture) {
-            self.touch.pointer_captured = Some(capture);
-            super::android_ime::pointer_capture(capture);
+        #[cfg(target_os = "android")]
+        {
+            let capture = self.touch.mouse && self.focused && self.player.is_some() && !self.pad_in_menu();
+            if self.touch.pointer_captured != Some(capture) {
+                self.touch.pointer_captured = Some(capture);
+                super::android_ime::pointer_capture(capture);
+            }
         }
     }
 }

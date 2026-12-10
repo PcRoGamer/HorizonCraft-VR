@@ -12,8 +12,8 @@
 //! The Touch controllers become a gamepad ([`pad`]), so menus and play work through
 //! the game's existing controller support.
 //!
-//! Android only; other targets compile an empty crate.
-#![cfg(target_os = "android")]
+//! Android and Windows (Virtual Desktop / VDXR and OpenXR); other targets compile an empty crate.
+#![cfg(any(target_os = "android", target_os = "windows"))]
 
 mod blit;
 mod warp;
@@ -21,7 +21,9 @@ mod warp;
 use ash::vk::{self, Handle};
 use glam::{Mat4, Quat, Vec3};
 use openxr as xr;
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, CString};
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -138,7 +140,9 @@ pub struct FrameViews {
 
 /// The activity the OpenXR loader and runtime attach to, set once by `android_main`.
 struct Context {
+    #[cfg(target_os = "android")]
     vm: usize,
+    #[cfg(target_os = "android")]
     activity: usize,
     /// Where `xr.pending` is kept: a launch whose session never got focus leaves it,
     /// and the next launch starts flat.
@@ -403,12 +407,19 @@ pub fn note_draw(outcome: &'static str) {
 /// # Safety
 /// `vm` must be the process's `JavaVM` and `activity` a JNI reference to the activity
 /// that will run the game, both valid for the rest of the process.
+#[cfg(target_os = "android")]
 pub unsafe fn set_android_context(vm: *mut c_void, activity: *mut c_void, marker_dir: PathBuf) {
     let _ = CONTEXT.set(Context {
         vm: vm as usize,
         activity: activity as usize,
         marker_dir,
     });
+}
+
+/// Optional marker directory for desktop (Windows / Virtual Desktop) launches.
+#[cfg(not(target_os = "android"))]
+pub fn set_desktop_context(marker_dir: PathBuf) {
+    let _ = CONTEXT.set(Context { marker_dir });
 }
 
 fn marker() -> Option<PathBuf> {
@@ -525,11 +536,66 @@ pub fn pad() -> Option<Pad> {
     (s.running && s.focused).then_some(s.pad)
 }
 
+#[cfg(not(target_os = "android"))]
+fn load_desktop_entry() -> Result<xr::Entry, String> {
+    if let Some(loader) = std::env::var_os("HORIZON_OPENXR_LOADER") {
+        // Safety: caller explicitly provided a Khronos OpenXR loader DLL path.
+        return unsafe { xr::Entry::load_from(std::path::Path::new(&loader), &()) }
+            .map_err(|e| format!("no OpenXR loader at HORIZON_OPENXR_LOADER: {e}"));
+    }
+    // Safety: loads `openxr_loader.dll` (next to the executable, on PATH, or in System32).
+    // Virtual Desktop (VDXR), SteamVR, and Oculus register their active runtime via
+    // `HKLM\SOFTWARE\Khronos\OpenXR\1\ActiveRuntime` or `XR_RUNTIME_JSON`.
+    unsafe { xr::Entry::load(&()) }.map_err(|e| format!("no OpenXR loader: {e}"))
+}
+
+/// Fast probe on desktop (Windows / Windows on ARM64) to check whether an OpenXR
+/// headset runtime (such as Virtual Desktop VDXR) is currently connected, so `Auto`
+/// graphics API selection can prefer Vulkan over DX12 only when VR is ready.
+#[cfg(not(target_os = "android"))]
+pub fn headset_available() -> bool {
+    if std::env::var("HORIZON_XR").as_deref() == Ok("0") {
+        return false;
+    }
+    let Ok(entry) = load_desktop_entry() else {
+        return false;
+    };
+    let Ok(available) = entry.enumerate_extensions() else {
+        return false;
+    };
+    if !available.khr_vulkan_enable {
+        return false;
+    }
+    let mut wanted = xr::ExtensionSet::default();
+    wanted.khr_vulkan_enable = true;
+    let Ok(instance) = entry.create_instance(
+        &xr::ApplicationInfo {
+            application_name: "Horizon",
+            application_version: 1,
+            engine_name: "Horizon",
+            engine_version: 1,
+            api_version: xr::Version::new(1, 0, 0),
+        },
+        &wanted,
+        &[],
+        &(),
+    ) else {
+        return false;
+    };
+    instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY).is_ok()
+}
+
+#[cfg(target_os = "android")]
+pub fn headset_available() -> bool {
+    std::env::var("HORIZON_XR").as_deref() != Ok("0") && CONTEXT.get().is_some()
+}
+
 /// A Vulkan instance and adapter made through OpenXR, or `None` to open the device
 /// the usual way (not a headset, no runtime, or VR failed to start last time).
 pub fn instance_and_adapter() -> Option<(wgpu::Instance, wgpu::Adapter)> {
+    #[cfg(target_os = "android")]
     let ctx = CONTEXT.get()?;
-    // `HORIZON_XR=0`: flat, as on a phone (A/B checks on a headset).
+    // `HORIZON_XR=0`: flat, as on a phone/desktop (A/B checks on a headset).
     if std::env::var("HORIZON_XR").as_deref() == Ok("0") {
         log::info!("Horizon VR: off (HORIZON_XR=0)");
         return None;
@@ -546,7 +612,11 @@ pub fn instance_and_adapter() -> Option<(wgpu::Instance, wgpu::Adapter)> {
         let _ = std::fs::remove_file(&marker);
         log::warn!("Horizon VR: the last VR launch never got focus; trying VR again");
     }
-    match open_instance(ctx) {
+    #[cfg(target_os = "android")]
+    let res = open_instance(ctx);
+    #[cfg(not(target_os = "android"))]
+    let res = open_instance();
+    match res {
         Ok(opened) => Some(opened),
         Err(e) => {
             log::warn!("Horizon VR: not starting VR: {e}");
@@ -555,13 +625,20 @@ pub fn instance_and_adapter() -> Option<(wgpu::Instance, wgpu::Adapter)> {
     }
 }
 
-fn open_instance(ctx: &Context) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
-    // Safety: the pointers come from android-activity and live as long as the process.
-    let platform =
-        unsafe { xr::AndroidPlatformInfo::new(ctx.vm as *mut c_void, ctx.activity as *mut c_void) };
-    // Safety: libopenxr_loader.so is the Khronos loader shipped in the APK.
-    let entry = unsafe { xr::Entry::load(&platform) }
-        .map_err(|e| format!("no OpenXR loader: {e}"))?;
+fn open_instance(#[cfg(target_os = "android")] ctx: &Context) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    #[cfg(target_os = "android")]
+    let (platform, entry) = {
+        // Safety: the pointers come from android-activity and live as long as the process.
+        let platform = unsafe {
+            xr::AndroidPlatformInfo::new(ctx.vm as *mut c_void, ctx.activity as *mut c_void)
+        };
+        // Safety: libopenxr_loader.so is the Khronos loader shipped in the APK.
+        let entry = unsafe { xr::Entry::load(&platform) }
+            .map_err(|e| format!("no OpenXR loader: {e}"))?;
+        (platform, entry)
+    };
+    #[cfg(not(target_os = "android"))]
+    let entry = load_desktop_entry()?;
     let available = entry
         .enumerate_extensions()
         .map_err(|e| format!("OpenXR extensions: {e}"))?;
@@ -574,7 +651,10 @@ fn open_instance(ctx: &Context) -> Result<(wgpu::Instance, wgpu::Adapter), Strin
     }
     let mut wanted = xr::ExtensionSet::default();
     wanted.khr_vulkan_enable = true;
-    wanted.khr_android_create_instance = true;
+    #[cfg(target_os = "android")]
+    {
+        wanted.khr_android_create_instance = true;
+    }
     // The compositor's sharpening, where offered: finer far detail for almost nothing.
     wanted.fb_composition_layer_settings = available.fb_composition_layer_settings;
     // The headset's CPU and GPU clocks, held high (`set_performance_levels`).
@@ -584,19 +664,20 @@ fn open_instance(ctx: &Context) -> Result<(wgpu::Instance, wgpu::Adapter), Strin
     // Application SpaceWarp: half the frames drawn, the rest made up by the headset.
     wanted.fb_space_warp =
         available.fb_space_warp && std::env::var("HORIZON_XR_SPACEWARP").as_deref() != Ok("0");
+    let app_info = xr::ApplicationInfo {
+        application_name: "Horizon",
+        application_version: 1,
+        engine_name: "Horizon",
+        engine_version: 1,
+        api_version: xr::Version::new(1, 0, 0),
+    };
+    #[cfg(target_os = "android")]
     let instance = entry
-        .create_instance(
-            &xr::ApplicationInfo {
-                application_name: "Horizon",
-                application_version: 1,
-                engine_name: "Horizon",
-                engine_version: 1,
-                api_version: xr::Version::new(1, 0, 0),
-            },
-            &wanted,
-            &[],
-            &platform,
-        )
+        .create_instance(&app_info, &wanted, &[], &platform)
+        .map_err(|e| format!("OpenXR instance: {e}"))?;
+    #[cfg(not(target_os = "android"))]
+    let instance = entry
+        .create_instance(&app_info, &wanted, &[], &())
         .map_err(|e| format!("OpenXR instance: {e}"))?;
     let props = instance.properties().map_err(|e| e.to_string())?;
     log::info!(
@@ -714,6 +795,7 @@ fn leak_names(list: &str) -> Vec<&'static CStr> {
         .collect()
 }
 
+#[cfg(target_os = "android")]
 fn android_sdk_version() -> u32 {
     std::process::Command::new("getprop")
         .arg("ro.build.version.sdk")
@@ -722,6 +804,11 @@ fn android_sdk_version() -> u32 {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "android"))]
+fn android_sdk_version() -> u32 {
+    0
 }
 
 /// Opens the device for `adapter` (from [`instance_and_adapter`]) through OpenXR and

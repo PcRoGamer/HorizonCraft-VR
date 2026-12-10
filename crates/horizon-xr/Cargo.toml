@@ -11,7 +11,7 @@ log = "0.4"
 glam = "0.30"
 wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "vulkan", "wgsl"] }
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "windows"))'.dependencies]
 openxr = { version = "0.22", default-features = false, features = ["loaded"] }
 ash = "0.38"
 

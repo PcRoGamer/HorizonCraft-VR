@@ -1397,7 +1397,7 @@ impl Game<'_> {
         batch.height -= lift;
         // VR: the open chat is a window on the panel in the room, as the inventory is (the
         // panel keeps only what is opaque, so the chat's own veils would not show).
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "windows"))]
         if focused && horizon_xr::active() {
             use horizon_client::hud_layout::fill;
             let o = &self.ui.chat.options;

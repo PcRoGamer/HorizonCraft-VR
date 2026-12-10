@@ -273,7 +273,7 @@ impl Game<'_> {
         let mut block_overlay = None;
         // VR: the real head, which leans into walls the body stops at; Vivecraft's view
         // inside a block. The 8 points of a 0.1 m box around it (the near plane's size).
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "windows"))]
         let head = horizon_xr::active()
             .then(horizon_xr::head_offset)
             .flatten()

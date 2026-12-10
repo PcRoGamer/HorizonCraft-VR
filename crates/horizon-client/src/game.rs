@@ -307,7 +307,7 @@ mod pad;
 mod pad_actions;
 #[cfg(target_os = "android")]
 mod android_ime;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "windows"))]
 mod android_input;
 mod touch;
 mod pad_menu;
@@ -8743,11 +8743,11 @@ impl Game<'_> {
     /// dialog) stays instead of pausing (`Gui.setPauseScreen`).
     /// VR runs: the window's focus says nothing there (the headset's keyboard takes it).
     fn xr_running() -> bool {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "windows"))]
         {
             horizon_xr::active()
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
         false
     }
     fn pause_if_inactive(&mut self) {
@@ -20047,7 +20047,7 @@ impl Game<'_> {
                     self.apply_mouse_look();
                     self.pad_look(elapsed.as_secs_f32());
                     // VR: the head looks around, after the sticks turned the body.
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_os = "windows"))]
                     self.xr_look();
                     self.advance_flight();
                     self.tick_world_icon();
@@ -20311,7 +20311,7 @@ impl Game<'_> {
             return;
         }
         self.touch_frame();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "windows"))]
         self.android_input_frame(event_loop);
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
         self.pause_if_inactive();
@@ -20367,7 +20367,7 @@ impl Game<'_> {
 /// VR: the controller holding the `left` or right arm, camera-relative world from its
 /// own axes (-Z ahead, toward the elbow is +Z); `None` off VR or while it isn't tracked.
 fn vr_hand_frame(left: bool) -> Option<glam::Mat4> {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     {
         let hands = horizon_xr::active().then(horizon_xr::last_hands).flatten()?;
         use horizon_xr::Hand;
@@ -20378,7 +20378,7 @@ fn vr_hand_frame(left: bool) -> Option<glam::Mat4> {
         let along = hands[aim as usize]?.rotation;
         return Some(glam::Mat4::from_translation(at) * glam::Mat4::from_quat(along));
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     {
         let _ = left;
         None
@@ -20387,9 +20387,9 @@ fn vr_hand_frame(left: bool) -> Option<glam::Mat4> {
 
 /// VR: the arms' vertex spans in the frame being built (`horizon_xr::set_hand_spans`).
 fn vr_set_hand_spans(spans: Vec<(u32, u32, bool)>) {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     horizon_xr::set_hand_spans(spans);
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     let _ = spans;
 }
 
@@ -20422,9 +20422,9 @@ fn vr_swing(attack: f32) -> glam::Mat4 {
 /// VR: the hand strikes by itself (`android_input`'s blow and swing gestures), so the arm
 /// does not swing as well.
 fn vr_gesture_active() -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     return android_input::xr_gesture_active();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     false
 }
 
@@ -20473,9 +20473,9 @@ impl Game<'_> {
 /// VR: a boat's turn this tick (degrees), for the player's view to follow frame by frame
 /// (`android_input::xr_look`); false off VR, where it turns at once.
 fn vr_defer_boat_turn(degrees: f32) -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     return android_input::defer_boat_turn(degrees);
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     {
         let _ = degrees;
         false
@@ -20484,9 +20484,9 @@ fn vr_defer_boat_turn(degrees: f32) -> bool {
 
 /// VR is on (the headset shows the game).
 fn vr_active() -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     return horizon_xr::active();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     false
 }
 
@@ -20497,9 +20497,9 @@ fn vr_dev_timing() -> bool {
 
 /// VR aims with the right controller: a crosshair in the middle of the view would lie.
 fn vr_hides_crosshair() -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "windows"))]
     return horizon_xr::active();
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
     false
 }
 /// clouds.png as filled cells (`CloudRenderer.prepare`: alpha 10 or more).

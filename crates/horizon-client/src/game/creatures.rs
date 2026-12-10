@@ -388,7 +388,7 @@ impl Game<'_> {
             ),
         );
         // VR: the window's player (the one standing where it stands) looks with the head.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "windows"))]
         let (yaw, pitch) = super::android_input::XR_HEAD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -396,7 +396,7 @@ impl Game<'_> {
                 (at[0] - p.position.x).abs() < 2.0 && (at[1] - p.position.y).abs() < 2.0 && (at[2] - p.position.z).abs() < 2.0
             })
             .map_or((self.yaw, self.pitch), |(_, look)| look);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
         let (yaw, pitch) = (self.yaw, self.pitch);
         Some(PlayerView {
             position: p.position,
