@@ -16,7 +16,9 @@
 //! - `check [--uses]` in a mod folder: `cargo check` for the host and wasm32, the package
 //!   rules, and what the mod uses of its pinned build (`sdk_cmds.rs`).
 //! - `check <file> [--json]`: what the registry checks of a submission
-//!   (`.hmod`, `.hpack`, resource pack `.zip`, `.hshader`).
+//!   (`.hmod`, `.hnmod`, `.hpack`, resource pack `.zip`, `.hshader`).
+//! - `android [--bundle <mod.hnmod>] [--lib <file.so>]`: a prebuilt native mod
+//!   for Android in `target/horizon-mod/<id>.hnmod` (docs/android-mods.md).
 //! - `hooks <text> [--all]`: search the pinned build's hooks (or every item) offline.
 //! - `sdk diff <build> <build>`: what changed in the surface between two builds.
 //! - `fits [<file.hmod>] [--build <name>]…`: whether the mod fits each build; exit 0 when all
@@ -25,6 +27,7 @@
 //! - `use-jar <path> [--take <prefix>]...`: list an exact original Java jar as a passive asset/data
 //!   source, optionally layering only the `assets/` and `data/` prefixes it takes.
 use horizon_mod_package::{Content, Manifest, Package, manifest::MANIFEST};
+mod android;
 mod bounded;
 mod check;
 mod internals;
@@ -104,6 +107,9 @@ fn main() -> ExitCode {
         Some("hooks") => sdk_cmds::hooks(&args[1..]),
         Some("sdk") => sdk_cmds::sdk(&args[1..]),
         Some("fits") => return sdk_cmds::fits(entry, &args[1..]),
+        Some("run") => run(&args[1..]),
+        Some("check") => check(&args[1..]),
+        Some("android") => android::main(&args[1..]),
         Some("registry") => registry::main(&args[1..]),
         Some("use-jar") => jar::run(&args[1..]),
         Some("internals") => internals::run(&args[1..]),

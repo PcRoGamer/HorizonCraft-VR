@@ -1473,6 +1473,9 @@ impl Game<'_> {
         if message.is_empty() || !self.chat_abilities().allows(&message) {
             return;
         }
+        if self.touch_button_command(&message) {
+            return;
+        }
         self.ui.chat.add_recent(&message);
         if let Some(args) =
             horizon_profiler_args(&message, self.remote.as_ref().map(|r| &r.chat_tree))
@@ -1805,6 +1808,8 @@ impl Game<'_> {
         // The fractional tick makes the smooth chat extra's slide move every
         // frame; vanilla's fade reads it too.
         let now = self.visual_ticks() as f32 + self.clock.fraction() as f32;
+        let lift = if focused { Self::chat_lift(batch) } else { 0.0 };
+        batch.height -= lift;
         // NeoForge's `CustomizeGuiOverlayEvent.Chat`: a mod may move the chat's bottom-left
         // corner, and the chat is drawn shifted by as much (`Gui.renderChat`'s translate).
         let (width, height) = (batch.width as i32, batch.height as i32);
@@ -1815,6 +1820,19 @@ impl Game<'_> {
         self.ui
             .chat
             .draw_at(batch, &self.gui.atlas, now, focused, offset);
+        batch.height += lift;
+    }
+    /// GUI pixels the chat moves up so the soft keyboard leaves it in view.
+    pub(super) fn chat_lift(batch: &HudBatch) -> f32 {
+        #[cfg(target_os = "android")]
+        {
+            let px = super::super::android_ime::ime_inset();
+            if px > 0.0 && batch.scale > 0.0 {
+                return (px / batch.scale).min(batch.height * 0.6).floor();
+            }
+        }
+        let _ = batch;
+        0.0
     }
     /// `HoverEvent.EntityTooltipInfo.getTooltipLines`: the name when the
     /// event has one, the entity type and the UUID.
@@ -1852,6 +1870,12 @@ impl Game<'_> {
         Some(horizon_protocol::crypto::uuid_string(bits))
     }
     pub(super) fn draw_chat_screen(&mut self, batch: &mut HudBatch) {
+        let lift = Self::chat_lift(batch);
+        batch.height -= lift;
+        self.draw_chat_screen_at(batch);
+        batch.height += lift;
+    }
+    fn draw_chat_screen_at(&mut self, batch: &mut HudBatch) {
         // A change no key was pressed after (a click, a paste, the chat opening
         // on a draft) reaches mods by the next frame.
         self.ask_chat_suggestions();

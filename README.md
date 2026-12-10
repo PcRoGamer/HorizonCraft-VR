@@ -5,6 +5,8 @@
   </picture>
 </p>
 
+<h1 align="center">Horizon для Android / Horizon for Android</h1>
+
 <p align="center">
   <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
   Play on existing worlds and servers.

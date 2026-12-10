@@ -132,9 +132,17 @@ impl Game<'_> {
         let model = self.player_model.as_ref();
         let slim = model.is_some_and(|m| m.slim);
         let sprites = &self.gui.atlas.sprites;
-        let (sprite, rect) = model
-            .and_then(|m| m.skin.as_deref())
+        // The profile screen's skin (Android) first: the model's skin can still be the
+        // default one while a world loads, and the arm stayed Steve's.
+        let (sprite, rect) = self
+            .local_skin
+            .location()
             .and_then(|skin| sprites.get_key_value(skin))
+            .or_else(|| {
+                model
+                    .and_then(|m| m.skin.as_deref())
+                    .and_then(|skin| sprites.get_key_value(skin))
+            })
             .or_else(|| sprites.get_key_value("entity/player/wide/steve"))?;
         Some((sprite.as_str(), rect, slim))
     }

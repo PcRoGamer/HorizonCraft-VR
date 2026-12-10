@@ -192,6 +192,32 @@ impl ModsState {
                         && !crate::entry::code_startup_refused(id)
                 })
                 .collect();
+        // Where the game opens prebuilt mods (Android), a `.hnmod` that carries content (its items, models, textures,
+        // sounds) has it read from the same file, on with its code.
+        if crate::game::prebuilt_mods::ON {
+            let mut selected: Vec<_> = self.selected.iter().cloned().collect();
+            let mut bundles: Vec<std::path::PathBuf> = Vec::new();
+            for dir in [
+                game_dir.join(crate::game::prebuilt_mods::DIR),
+                game_dir.join(mod_list::NATIVE_DIR),
+            ] {
+                for p in horizon_mod_package::find(&dir) {
+                    let native = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hnmod"));
+                    if native
+                        && horizon_mod_package::Package::has_manifest(&p)
+                        && !bundles.iter().any(|b| b.file_name() == p.file_name())
+                    {
+                        bundles.push(p);
+                    }
+                }
+            }
+            for path in bundles {
+                if let Ok(package) = horizon_mod_package::Package::read_bundle_content(&path) {
+                    selected.push(horizon_mod_package::selection::SelectedPackage { package, path });
+                }
+            }
+            self.selected = selected.into();
+        }
         self.refused = Default::default();
     }
 
@@ -935,7 +961,11 @@ pub(super) fn content_overlay(
         &overrides,
     )
     .map_err(|error| error.to_string())?;
-    let cache = here.join(".horizon-cache");
+    // HORIZON_CACHE: on Android the overlay is built in internal storage, as the resource packs'
+    // (`packs::cache_dir`): the game folder is shared storage, which refuses the overlay's symlinks.
+    let cache = std::env::var_os("HORIZON_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| here.join(".horizon-cache"));
     // Content admission and the live code-dispatch boundary jointly determine
     // what loaded. Namespaces and raw startup metadata cannot answer this.
     let inventory = sources.enabled_inventory(|id| mods.iter().any(|loaded| loaded.id == id));
@@ -1706,8 +1736,13 @@ impl Game<'_> {
         }
 
         let native_dir = Self::game_dir().join(mod_list::NATIVE_DIR);
-        let unbuilt = not_built(&native_dir, built, &self.settings.mods.installed);
-        self.settings.mods.installed.extend(unbuilt);
+        if crate::game::prebuilt_mods::ON {
+            // This game can't be built with mods: it opens the libraries they carry instead.
+            self.start_prebuilt_mods();
+        } else {
+            let unbuilt = not_built(&native_dir, built, &self.settings.mods.installed);
+            self.settings.mods.installed.extend(unbuilt);
+        }
         self.mods.report_refusals(&mut self.settings.mods.installed);
         self.settings
             .mods

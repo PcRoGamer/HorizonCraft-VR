@@ -316,7 +316,11 @@ impl Game<'_> {
             mob.cape = cape;
         }
         if self.player_model.is_some() {
-            let (skin, is_slim) = self.drawn_skin(own, skin_of(&skins, own));
+            // The profile screen's own skin (Android) wins over the server's.
+            let (skin, is_slim) = match self.local_skin.chosen() {
+                Some(chosen) => chosen,
+                None => self.drawn_skin(own, skin_of(&skins, own)),
+            };
             // Avatar.isModelPartShown(CAPE): the Skin Customization option.
             let cape = capes
                 .get(&own)

@@ -70,11 +70,11 @@ pub(super) struct Pads {
     #[cfg(feature = "controllers")]
     devices: hardware::Devices,
     /// The virtual pad of `horizon-ctl pad`.
-    injected: PadState,
+    pub(super) injected: PadState,
     /// The virtual pad was in use at the last poll.
     virtual_input: bool,
     /// Buttons a `pad ... tap` releases at the next poll.
-    taps: Vec<Button>,
+    pub(super) taps: Vec<Button>,
     pub(super) edges: Edges,
     activity: gamepad::Activity,
     context: Option<Context>,
@@ -221,7 +221,11 @@ mod hardware {
     use serde_json::{Value, json};
 
     impl Pads {
+        /// On Android, the controllers the activity's input events report (`android_input`).
         pub(super) fn read(&mut self) -> PadState {
+            #[cfg(target_os = "android")]
+            return crate::game::android_input::pad_state();
+            #[cfg(not(target_os = "android"))]
             PadState::default()
         }
         pub(in crate::game) fn release_hardware(&mut self) {}
@@ -405,10 +409,16 @@ impl Game<'_> {
             self.pad_cancel_inputs(event_loop);
         }
         self.pad.context = Some(context);
+        // Controllers off: the touch controls still drive the virtual pad, and
+        // its buttons go through the same edge handling as a real pad's.
         // A registered input source drives in the pad modules' place: they read no pad and act on
         // nothing, as when controllers are off, so a pad's events can't disagree with what the
         // source answers.
-        if !self.settings.controller.enabled || self.input_source.is_some() {
+        let touch_only = !self.settings.controller.enabled && self.input_source.is_none();
+        let off = !touch_only && (!self.settings.controller.enabled || self.input_source.is_some());
+        if off
+            || (touch_only && self.pad.injected == PadState::default() && self.pad.taps.is_empty())
+        {
             self.pad_output_off();
             self.pad_cancel_inputs(event_loop);
             // The radial menu closed with the pad: its overlay fades out, as for a cancel.
@@ -423,7 +433,10 @@ impl Game<'_> {
             }
             return;
         }
-        let hardware = match self.pad.feed {
+        let hardware = if touch_only {
+            PadState::default()
+        } else {
+            match self.pad.feed {
             // A scripted run leaves the person's pad at rest and unread, as the window drops
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
             // go of the run's A held in a menu. A held button lets go as the run starts and is
@@ -431,6 +444,7 @@ impl Game<'_> {
             _ if self.scripted_run() => PadState::default(),
             Some(state) => state,
             None => self.pad.read(),
+            }
         };
         // A Nintendo pad going by its letters is read that way: its own, or the one
         // splitscreen's router feeds this player.
@@ -493,15 +507,25 @@ impl Game<'_> {
             }
         }
         let edges = self.pad.edges.update(&state, threshold);
+        // On Android the touch controls drive the virtual pad: only the hardware one counts.
+        let hardware_active = hardware.active(&self.settings.controller);
         if activity && self.pad_focused() {
             self.last_input = Instant::now();
-            self.pad.in_use = true;
+            // Touch is not a controller: no pad cursor, glyphs or pad keyboard for it.
+            if !touch_only && (hardware_active || !cfg!(target_os = "android")) {
+                self.pad.in_use = true;
+            }
             self.pad.keyboard_took_over = false;
+        }
+        if hardware_active && cfg!(target_os = "android") {
+            self.touch.hardware = true;
         }
         self.pad.state = state;
         self.pad_radial_frame();
         self.pad_drop_frame();
-        self.pad_output_frame();
+        if !touch_only {
+            self.pad_output_frame();
+        }
         // Damage from any source, here or on a server; nothing counts on
         // the title screen.
         let health = self

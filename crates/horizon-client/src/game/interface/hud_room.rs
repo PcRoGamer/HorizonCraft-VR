@@ -87,6 +87,7 @@ impl Game<'_> {
         self.draw_tutorial_toasts(batch, hidden);
         self.draw_pack_toasts(batch, hidden);
         self.draw_music_toast(batch, hidden);
+        self.draw_touch_controls(batch);
     }
 
     /// The hands drawn in first person this frame: none while an overlay holds the view, as the

@@ -321,6 +321,19 @@ impl Game<'_> {
         if !locked {
             self.trace_window_event(origin, &event);
         }
+        // Android's back button or gesture: Escape (close the screen, or pause).
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event
+            && key.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::BrowserBack)
+        {
+            if key.state == ElementState::Pressed && !key.repeat {
+                self.touch_back();
+            }
+            return;
+        }
+        if let WindowEvent::Touch(touch) = &event {
+            self.touch_event(event_loop, *touch);
+            return;
+        }
         if self.loading_overlay_preview_takes(&event) {
             return;
         }
@@ -515,6 +528,9 @@ impl Game<'_> {
             return;
         }
         self.input_frame();
+        self.touch_frame();
+        #[cfg(target_os = "android")]
+        self.android_input_frame(event_loop);
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
         self.settle_after_run(event_loop);
         self.pause_if_inactive();
@@ -525,10 +541,21 @@ impl Game<'_> {
             event_loop.exit();
             return;
         }
+        // In the background nothing is simulated or drawn: the loop waits for `resumed`.
+        #[cfg(target_os = "android")]
+        if crate::game::ANDROID_BACKGROUND.load(Ordering::Relaxed) {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            return;
+        }
         if self.export_held() {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(16),
             ));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if crate::game::ANDROID_BACKGROUND.load(Ordering::Relaxed) {
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
             return;
         }
         if let Some(w) = &self.window {
@@ -581,6 +608,19 @@ impl Game<'_> {
 impl ApplicationHandler for Game<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            // Android: the native window is back after the app was in the background.
+            #[cfg(target_os = "android")]
+            {
+                crate::game::ANDROID_BACKGROUND.store(false, Ordering::Relaxed);
+                self.audio.set_output_paused(false);
+                // The time away is not simulated in one go when the loop wakes up.
+                self.previous = Instant::now();
+            }
+            if let Some(renderer) = &mut self.renderer
+                && let Err(e) = renderer.regain_surface()
+            {
+                log::warn!("Horizon: surface not recreated: {e}");
+            }
             return;
         }
         debug_keys::warm_debug_cpu();
@@ -639,6 +679,41 @@ impl ApplicationHandler for Game<'_> {
         self.ime_area = None;
         self.apply_settings();
         self.previous = Instant::now();
+    }
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        // Android: the native window goes away in the background. Stop polling
+        // so the process sleeps instead of running at full speed behind Home.
+        // Home or another app: the game freezes. A world opens the pause menu (single player
+        // stops its server ticking), the sound output stops and the loop sleeps until the
+        // window is back.
+        #[cfg(target_os = "android")]
+        {
+            crate::game::ANDROID_BACKGROUND.store(true, Ordering::Relaxed);
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
+            if self.player.is_some()
+                && self.title.is_none()
+                && self.screen == Screen::Playing
+                && self.control.is_none()
+            {
+                self.screen = Screen::Paused;
+            }
+            // Android may kill a background app without another word: the world, the
+            // player's inventory and position are saved now, before the server pauses.
+            if self.integrated.is_some() && self.title.is_none() {
+                let reply = self.owner_console_command("save-all flush");
+                log::info!("Horizon: saved on going to the background: {reply:?}");
+            }
+            if let Some(server) = &self.integrated {
+                server.set_paused(true);
+            }
+            self.touch_release_all();
+            crate::game::android_input::reset();
+            self.touch.pointer_captured = None;
+            self.audio.set_output_paused(true);
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.lose_surface();
+        }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)

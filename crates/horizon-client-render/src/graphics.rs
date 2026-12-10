@@ -963,6 +963,11 @@ pub struct Graphics {
     /// Whether hardware ray tracing (`EXPERIMENTAL_RAY_QUERY` and `RayScene`) follows the pack
     /// (`auto`), is always requested (`on`), or stays disabled (`off`).
     pub ray_tracing: RayTracingMode,
+    /// Opaque terrain drawn apart from cutout terrain (leaves, grass), first
+    /// and with a shader that never discards, so the GPU's early depth test
+    /// stays on. Off by default (0.3.5 had it on under `opaqueSplit`, which is
+    /// now ignored); it changes only how fast terrain draws.
+    pub opaque_split: bool,
     /// The graphics API (Windows only; see `GraphicsApi`).
     pub api: GraphicsApi,
     /// Backend hold after a GPU search watchdog timeout (`gfx::safe_start`): applied in memory
@@ -1040,6 +1045,7 @@ impl Default for Graphics {
             battery: false,
             shadow_cache: false,
             ray_tracing: RayTracingMode::Auto,
+            opaque_split: cfg!(target_os = "android"),
             api: GraphicsApi::Auto,
             watchdog_api: None,
             watchdog_driver: None,
@@ -1229,6 +1235,8 @@ impl Graphics {
                 "shadowCache" => g.shadow_cache = flag(g.shadow_cache),
                 "rayTracing" => g.ray_tracing = RayTracingMode::parse(value),
                 "batchTranslucent" => g.translucent_batching = flag(g.translucent_batching),
+                "hdrSmoothGradients" => g.hdr_smooth_gradients = flag(g.hdr_smooth_gradients),
+                "fastOpaquePass" => g.opaque_split = flag(g.opaque_split),
                 "graphicsApi" => g.api = GraphicsApi::from_name(value).unwrap_or_default(),
                 "watchdogApi" => g.watchdog_api = GraphicsApi::from_name(value),
                 "watchdogDriver" => g.watchdog_driver = Some(value.to_owned()),
@@ -1265,7 +1273,7 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nfastOpaquePass:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1320,6 +1328,7 @@ impl Graphics {
             self.hdr_look.name(),
             bool_text(self.battery),
             bool_text(self.shadow_cache),
+            bool_text(self.opaque_split),
             self.ray_tracing.name(),
             self.api.name(),
             self.shader_pack,
@@ -1728,6 +1737,7 @@ mod tests {
             battery: true,
             shadow_cache: true,
             ray_tracing: RayTracingMode::On,
+            opaque_split: true,
             api: GraphicsApi::Dx12,
             watchdog_api: Some(GraphicsApi::OpenGl),
             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),

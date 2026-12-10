@@ -31,6 +31,7 @@ members = [
     "crates/horizon-client-lib",
     "crates/horizon-gameplay",
     "crates/horizon-client-gameplay",
+    "crates/horizon-android",
     "crates/horizon-client-core",
     "crates/horizon-client-input",
     "crates/horizon-client-render",
@@ -67,6 +68,8 @@ members = [
     "crates/horizon-mod-surface",
     "crates/horizon-mod-api-gen/dispatch-tests",
     "crates/horizon-mod-wasm/wire-loopback",
+    "crates/horizon-native-abi",
+    "crates/horizon-mod-sdk",
     "crates/cargo-horizon-mod",
     "crates/horizon-port-pack",
     "crates/horizon-port-pack-cli",
@@ -118,6 +121,8 @@ naga = { path = "third_party/naga" }
 # game died before main on CPUs without it (Core 2, #7264; THIRD_PARTY_NOTICES.md). Drop this and
 # the folder once a libmimalloc-sys release has microsoft/mimalloc#1291's fix.
 libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
+# winit with an input filter on Android (gamepad and mouse events; third_party/winit).
+winit = { path = "third_party/winit" }
 
 # Line tables keep file:line in backtraces; full debug info made every
 # example and test binary hundreds of megabytes and slow to link.

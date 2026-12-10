@@ -155,6 +155,7 @@ pub enum H {
     RayTracing,
     /// Opens the shader pack list (`options_ui::Page::ShaderPacks`).
     ShaderPacks,
+    OpaqueSplit,
     GraphicsApi,
     TranslucentBatching,
 }
@@ -556,11 +557,18 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                 ),
                 (
                     "Power",
-                    vec![h(
-                        H::BatteryMode,
-                        None,
-                        "60 FPS cap (30 in menus or unfocused), half the workers: less power.",
-                    )],
+                    vec![
+                        h(
+                            H::BatteryMode,
+                            None,
+                            "60 FPS cap (30 in menus or unfocused), half the workers: less power.",
+                        ),
+                        h(
+                            H::OpaqueSplit,
+                            None,
+                            "Draws solid blocks before leaves and grass: faster terrain.",
+                        ),
+                    ],
                 ),
             ],
         ),
@@ -1034,6 +1042,7 @@ impl H {
             H::RayTracing => labelled("Ray Tracing", g.ray_tracing.label()),
             // A press across the row, as Calibrate...: the list it opens shows the pick.
             H::ShaderPacks => Text::literal(lang::get("Shader Packs...")),
+            H::OpaqueSplit => labelled("Fast Opaque Pass", on_off(g.opaque_split)),
             H::GraphicsApi => labelled("Graphics API", g.api.label()),
             // Greyed out where the device can't (`Item::blocked`): Off, as it is there, while
             // the saved value waits for a device that can.
@@ -1175,6 +1184,7 @@ impl H {
             H::BatteryMode => g.battery = !g.battery,
             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
             H::RayTracing => g.ray_tracing = step(&RayTracingMode::ALL, g.ray_tracing, back),
+            H::OpaqueSplit => g.opaque_split = !g.opaque_split,
             H::GraphicsApi => {
                 g.api = step(GraphicsApi::choices(), g.api, back);
                 g.watchdog_api = None;
@@ -1321,6 +1331,11 @@ impl Item {
             Item::Horizon(H::TranslucentBatching) => {
                 g.translucent_batching && crate::graphics::translucent_batching_offered()
             }
+            Item::Horizon(H::HdrSmoothGradients) => {
+                g.hdr_smooth_gradients && crate::graphics::smooth_gradients_offered()
+            }
+            Item::Horizon(H::OpaqueSplit) => g.opaque_split,
+            Item::Vanilla(Opt::ViewBobbing) => s.view_bobbing,
             Item::Vanilla(Opt::Vsync) => s.vsync,
             Item::Extra(e) => return e.switch(&s.extras),
             Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
@@ -1400,6 +1415,7 @@ impl Item {
                         | H::BatteryMode
                         | H::ShadowCache
                         | H::RayTracing
+                        | H::OpaqueSplit
                         | H::GraphicsApi
                         | H::TranslucentBatching
                 )

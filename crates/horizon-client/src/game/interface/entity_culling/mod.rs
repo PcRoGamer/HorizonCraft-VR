@@ -46,6 +46,9 @@ impl Game<'_> {
     }
 
     pub(super) fn prepare_entity_culling(&mut self, camera: glam::DVec3) {
+        let [entities, tags] = self.cull_counts.replace([0; 2]);
+        self.perf_counts[0] = entities;
+        self.perf_counts[1] = tags;
         // The ray scene's entity layer reads the stream's vertices: GPU-posed models have none.
         let reach = self.renderer.as_ref().filter(|_| !self.skinning());
         self.native_shaders.ray_reach = reach.and_then(|r| r.ray_entity_reach(camera));
@@ -65,6 +68,7 @@ impl Game<'_> {
         {
             self.occlusion
                 .record_vertices_culled(mode, vertices.len().saturating_sub(start));
+            self.count_cull(0);
             self.drop_culled(vertices, start);
         }
         hidden
@@ -142,9 +146,23 @@ impl Game<'_> {
         if self.occlusion_hidden_camera_bounds(lo, hi) {
             self.occlusion
                 .record_vertices_culled(self.entity_culling_mode(), 2);
+            self.count_cull(0);
             return true;
         }
         false
+    }
+
+    /// One more occlusion cull this frame: 0 an entity, 1 a name tag.
+    pub(super) fn count_cull(&self, kind: usize) {
+        let mut c = self.cull_counts.get();
+        c[kind] = c[kind].saturating_add(1);
+        self.cull_counts.set(c);
+    }
+
+    /// Whether the occlusion culler hides a box given relative to the camera,
+    /// without counting it as an entity.
+    pub(super) fn occluded_camera_bounds(&self, lo: glam::Vec3, hi: glam::Vec3) -> bool {
+        self.occlusion_hidden_camera_bounds(lo, hi)
     }
 
     fn occlusion_hidden_camera_bounds(&self, lo: glam::Vec3, hi: glam::Vec3) -> bool {
@@ -183,13 +201,17 @@ impl Game<'_> {
         if self.occlusion.bypasses(mode) || entity.render_glowing(self) {
             return EntityCullDecision::Bypass;
         }
-        self.occlusion.decide(
+        let decision = self.occlusion.decide(
             section_scene!(self),
             self,
             mode,
             entity.render_id(),
             render_bounds,
-        )
+        );
+        if matches!(decision, EntityCullDecision::Hidden) {
+            self.count_cull(0);
+        }
+        decision
     }
 
     /// Refine an AABB-visible result with the exact bounds of the rendered mesh.

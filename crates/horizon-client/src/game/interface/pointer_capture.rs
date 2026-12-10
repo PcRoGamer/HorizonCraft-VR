@@ -255,8 +255,13 @@ impl Game<'_> {
                 None
             };
             self.captured = self.capture_mode.is_some();
+            // Android has no pointer to grab: touch turns the view (game/touch.rs).
+            #[cfg(target_os = "android")]
+            {
+                self.captured = true;
+            }
             // Windows already warped above, inside the clip's own position.
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
             if self.captured && self.focused {
                 warp(window);
             }

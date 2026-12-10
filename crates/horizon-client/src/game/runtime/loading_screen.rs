@@ -36,7 +36,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         return result;
     }
     let mut app = app_hook::app_for(game);
-    let result = EventLoop::new()?.run_app(&mut app);
+    let result = crate::game::new_event_loop()?.run_app(&mut app);
     game = app.into_game();
     narrator::stop();
     leave_fullscreen_after(&result, &mut game.settings);
@@ -80,6 +80,8 @@ pub(super) struct Loading {
     pub(super) title_drawn: bool,
     pub(super) menu: startup_menu::StartupMenu,
     pub(super) error: Option<Box<dyn std::error::Error>>,
+    /// The one finger acting as the mouse; others are ignored (no double clicks).
+    pub(super) touch_finger: Option<u64>,
 }
 /// How long the handoff waits for the first title frame before building the
 /// world renderer anyway (a hidden window may never be asked to redraw).
@@ -95,6 +97,12 @@ impl Loading {
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            // Android: the native window is back after the app was in the background.
+            if let Some(renderer) = &mut self.renderer
+                && let Err(e) = renderer.regain_surface()
+            {
+                log::warn!("Horizon: surface not recreated: {e}");
+            }
             return;
         }
         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
@@ -192,6 +200,12 @@ impl Loading {
 
         self.window = Some(window);
     }
+    pub(super) fn suspended(&mut self, _: &ActiveEventLoop) {
+        // Android: the native window goes away in the background.
+        if let Some(renderer) = &mut self.renderer {
+            renderer.lose_surface();
+        }
+    }
     pub(super) fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -202,6 +216,53 @@ impl Loading {
             return;
         }
         follow_keymap(&mut event);
+        // The loading screen has no Game yet, so it does not go through
+        // touch.rs. Android sends fingers as Touch, not mouse: without this
+        // the title is on screen and dead until the world renderer swap.
+        if let WindowEvent::Touch(touch) = event {
+            let device_id = touch.device_id;
+            let mut position = touch.location;
+            match touch.phase {
+                TouchPhase::Started if self.touch_finger.is_none() => self.touch_finger = Some(touch.id),
+                _ if self.touch_finger != Some(touch.id) => return,
+                TouchPhase::Ended | TouchPhase::Cancelled => self.touch_finger = None,
+                _ => {}
+            }
+            // A cancelled touch (a system gesture took it) lets go off screen: no click.
+            if touch.phase == TouchPhase::Cancelled {
+                position = winit::dpi::PhysicalPosition::new(-1.0, -1.0);
+            }
+            if let Err(error) = self.menu_event(
+                event_loop,
+                WindowEvent::CursorMoved {
+                    device_id,
+                    position,
+                },
+            ) {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
+            let state = match touch.phase {
+                TouchPhase::Started => Some(ElementState::Pressed),
+                TouchPhase::Ended | TouchPhase::Cancelled => Some(ElementState::Released),
+                TouchPhase::Moved => None,
+            };
+            if let Some(state) = state
+                && let Err(error) = self.menu_event(
+                    event_loop,
+                    WindowEvent::MouseInput {
+                        device_id,
+                        state,
+                        button: MouseButton::Left,
+                    },
+                )
+            {
+                self.error = Some(error);
+                event_loop.exit();
+            }
+            return;
+        }
         if let Err(error) = self.menu_event(event_loop, event) {
             self.error = Some(error);
             event_loop.exit();
@@ -461,6 +522,12 @@ impl ApplicationHandler for App {
         match self {
             App::Loading(loading) => loading.resumed(event_loop),
             App::Ready(game) => game.resumed(event_loop),
+        }
+    }
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            App::Loading(loading) => loading.suspended(event_loop),
+            App::Ready(game) => game.suspended(event_loop),
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

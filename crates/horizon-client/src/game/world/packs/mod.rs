@@ -24,9 +24,12 @@ use std::{
 
 /// Where overlay roots are built (beside options.txt).
 pub fn cache_dir() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_default()
-        .join(".horizon-cache/resourcepacks")
+    // HORIZON_CACHE: on Android the overlay lives in internal storage, since
+    // shared storage (/sdcard) refuses symlinks.
+    std::env::var_os("HORIZON_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join(".horizon-cache"))
+        .join("resourcepacks")
 }
 pub fn packs_dir() -> PathBuf {
     std::env::current_dir()
@@ -35,8 +38,17 @@ pub fn packs_dir() -> PathBuf {
 }
 /// `Blaze3D.openPath`: the desktop's handler on the folder (the default file manager).
 pub fn open_folder(dir: &Path) {
+    #[cfg(target_os = "android")]
+    {
+        crate::game::android_ime::open_game_folder(dir);
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     if let Err(e) = horizon_client::desktop::open_path(dir) {
+    }
         log::warn!("Horizon: could not open {}: {e}", dir.display());
+    }
     }
 }
 /// `Blaze3D.openUri`: the system browser on the link.

@@ -3535,7 +3535,7 @@ impl Game<'_> {
         }
         let mut ran = false;
         self.native_command(command, &mut ran);
-        ran
+        ran || self.prebuilt_command(command) || self.sdk_command(command)
     }
     /// The zoom in effect while playing (a native mod's); the spyglass's own
     /// view wins.

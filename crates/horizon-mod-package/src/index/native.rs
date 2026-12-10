@@ -509,4 +509,29 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn prebuilt_libraries_sit_under_bin_of_their_target() {
+        let lib = "bin/aarch64-linux-android/libveinminer.so";
+        let with = Manifest {
+            binaries: [("aarch64-linux-android".to_owned(), lib.to_owned())].into(),
+            ..manifest()
+        };
+        assert!(with.check().is_ok());
+        for bad in [
+            "libveinminer.so",
+            "bin/x86_64-linux-android/lib.so",
+            "bin/aarch64-linux-android/../x.so",
+        ] {
+            let m = Manifest {
+                binaries: [("aarch64-linux-android".to_owned(), bad.to_owned())].into(),
+                ..manifest()
+            };
+            assert!(m.check().is_err(), "{bad}");
+        }
+        assert!(
+            !serde_json::to_string(&manifest())
+                .unwrap()
+                .contains("binaries")
+        );
+    }
 }

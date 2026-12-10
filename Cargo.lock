@@ -205,6 +205,9 @@ name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
 
 [[package]]
 name = "arboard"
@@ -412,6 +415,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "atomic-polyfill"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
+dependencies = [
+ "critical-section",
 ]
 
 [[package]]
@@ -737,7 +749,7 @@ dependencies = [
  "wasm-encoder 0.261.0",
  "wasmparser 0.261.0",
  "wat",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -1460,6 +1472,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.6",
+]
+
+[[package]]
 name = "derive_utils"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2103,6 +2126,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2140,6 +2172,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a596f1b20ed2cc5ecac41a164aaebc7258057060f06c0cf7a2ba3991ee7990fb"
 dependencies = [
  "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "heapless"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
+dependencies = [
+ "atomic-polyfill",
+ "hash32",
+ "rustc_version",
+ "serde",
+ "spin",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -2275,6 +2321,58 @@ name = "horizon-addresses"
 version = "0.1.0"
 
 [[package]]
+name = "horizon-android"
+version = "0.4.4-test"
+dependencies = [
+ "ab_glyph",
+ "bytemuck",
+ "chrono",
+ "flate2",
+ "fs4",
+ "glam",
+ "horizon-anticheat",
+ "horizon-assets",
+ "horizon-bench",
+ "horizon-client",
+ "horizon-client-core",
+ "horizon-client-input",
+ "horizon-client-render",
+ "horizon-command",
+ "horizon-core",
+ "horizon-friends",
+ "horizon-hdr",
+ "horizon-items",
+ "horizon-mod-package",
+ "horizon-native-abi",
+ "horizon-prepare",
+ "horizon-protocol",
+ "horizon-server-files",
+ "horizon-shader-api",
+ "horizon-shaders",
+ "horizon-telemetry",
+ "horizon-theme",
+ "horizon-threads",
+ "horizon-world",
+ "jni 0.21.1",
+ "libc",
+ "log",
+ "miniz_oxide 0.8.9",
+ "naga",
+ "png",
+ "pollster",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
+ "unicode-bidi",
+ "ureq",
+ "wgpu",
+ "winit",
+ "zip 2.6.1",
+]
+
+[[package]]
 name = "horizon-anticheat"
 version = "0.1.0"
 dependencies = [
@@ -2293,7 +2391,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -2363,9 +2461,11 @@ dependencies = [
  "horizon-mod-api-macros",
  "horizon-mod-package",
  "horizon-mod-runtime",
+ "horizon-mod-sdk",
  "horizon-mod-vocab",
  "horizon-mod-wasm",
  "horizon-narrator",
+ "horizon-native-abi",
  "horizon-optifine",
  "horizon-perf",
  "horizon-perf-format",
@@ -2377,6 +2477,8 @@ dependencies = [
  "horizon-telemetry",
  "horizon-threads",
  "horizon-world",
+ "jni 0.21.1",
+ "libc",
  "log",
  "naga",
  "objc2 0.6.5",
@@ -2384,6 +2486,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png",
  "pollster",
+ "postcard",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2396,7 +2499,7 @@ dependencies = [
  "wgpu",
  "winit",
  "winresource",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -2427,6 +2530,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "horizon-client-core",
+ "horizon-dualsense",
  "horizon-engine-slots",
  "horizon-hooks",
  "horizon-mod-api-macros",
@@ -2513,7 +2617,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "xxhash-rust",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -2574,7 +2678,7 @@ dependencies = [
  "ureq",
  "wgpu",
  "winit",
- "zip",
+ "zip 9.1.3",
  "zune-jpeg",
 ]
 
@@ -2916,7 +3020,7 @@ dependencies = [
  "wat",
  "windows-sys 0.61.2",
  "xz4rust",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -2942,6 +3046,16 @@ name = "horizon-mod-runtime"
 version = "0.1.0"
 dependencies = [
  "horizon-core",
+]
+
+[[package]]
+name = "horizon-mod-sdk"
+version = "0.2.0"
+dependencies = [
+ "libloading",
+ "log",
+ "postcard",
+ "serde",
 ]
 
 [[package]]
@@ -3054,6 +3168,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-native-abi"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "horizon-official"
 version = "0.1.0"
 dependencies = [
@@ -3089,7 +3210,7 @@ dependencies = [
  "horizon-system",
  "log",
  "regex",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -3174,7 +3295,7 @@ dependencies = [
  "toml",
  "ureq",
  "url",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -3194,7 +3315,7 @@ dependencies = [
  "regex",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -3265,7 +3386,7 @@ dependencies = [
  "toml",
  "ureq",
  "windows-sys 0.61.2",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -3314,7 +3435,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "toml",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -3325,7 +3446,7 @@ dependencies = [
  "horizon-core",
  "naga",
  "png",
- "zip",
+ "zip 9.1.3",
 ]
 
 [[package]]
@@ -5275,6 +5396,7 @@ dependencies = [
  "cobs",
  "embedded-io 0.4.0",
  "embedded-io 0.6.1",
+ "heapless",
  "serde",
 ]
 
@@ -8225,8 +8347,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",
@@ -8596,6 +8716,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "zip"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
+dependencies = [
+ "arbitrary",
+ "crc32fast",
+ "crossbeam-utils",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "zopfli",
 ]
 
 [[package]]

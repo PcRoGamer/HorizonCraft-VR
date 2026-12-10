@@ -113,6 +113,8 @@ pub fn world_drawn(world: &mut WorldDrawn<'_>) {
     if let Some(s) = SLOTS.get() {
         (s.world_drawn)(world);
     }
+    // Prebuilt SDK mods' post passes (mod ABI 4).
+    crate::sdk_post::draw(world);
 }
 pub fn hand_drawn(hand: &mut HandDrawn<'_>) {
     if let Some(s) = SLOTS.get() {
@@ -124,10 +126,11 @@ pub fn needs() -> RenderNeeds {
     if let Some(s) = SLOTS.get() {
         (s.render_needs)(&mut n);
     }
+    crate::sdk_post::needs(&mut n);
     n
 }
 pub fn world_drawn_hooked() -> bool {
-    SLOTS.get().is_some_and(|s| (s.world_drawn_hooked)())
+    SLOTS.get().is_some_and(|s| (s.world_drawn_hooked)()) || crate::sdk_post::active()
 }
 pub fn hand_drawn_hooked() -> bool {
     SLOTS.get().is_some_and(|s| (s.hand_drawn_hooked)())

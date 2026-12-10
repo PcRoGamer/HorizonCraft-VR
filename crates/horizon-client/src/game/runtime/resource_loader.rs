@@ -300,9 +300,10 @@ pub(super) fn run_loading(
         title_drawn: false,
         menu,
         error: None,
+        touch_finger: None,
     };
     let mut app = App::Loading(Box::new(loading));
-    let result = EventLoop::new()?.run_app(&mut app);
+    let result = crate::game::new_event_loop()?.run_app(&mut app);
     narrator::stop();
     match &mut app {
         // Ready: splitscreen around P1's game.

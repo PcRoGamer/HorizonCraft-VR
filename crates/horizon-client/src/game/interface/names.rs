@@ -324,6 +324,13 @@ impl Game<'_> {
                 ) {
                     continue;
                 }
+                // A mod (Entity Culling) can hide the tags of entities wholly behind blocks.
+                if self.prebuilt.asked.hide_occluded_name_tags
+                    && self.occluded_camera_bounds((lo - camera).as_vec3(), (hi - camera).as_vec3())
+                {
+                    self.count_cull(1);
+                    continue;
+                }
                 let marks = self.hooks_name_marks(m, Some(m.id) == own_id);
                 let at = match marks.top {
                     Some(top) => p + glam::DVec3::Y * cosmetic_lift(top, m.model_scale()),

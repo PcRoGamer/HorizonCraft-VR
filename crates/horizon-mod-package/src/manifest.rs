@@ -280,6 +280,12 @@ pub struct Native {
     /// server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also name each host, and by default none does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub http: bool,
+    /// Prebuilt libraries for games that can't build the mod from source
+    /// (Android), by target (`aarch64-linux-android`) → the library's path in
+    /// the bundle, `bin/<target>/<name>`. They speak `horizon-native-abi`
+    /// (docs/android-mods.md), not the mixins.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub binaries: std::collections::BTreeMap<String, String>,
 }
 
 /// One declared game internal, as listed in the pinned game's `internals.json`.
@@ -348,6 +354,23 @@ pub fn revision(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A prebuilt library's place: `bin/<target>/<file>`, plain names only.
+pub fn binary_path(target: &str, path: &str) -> bool {
+    let plain = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            && p != "."
+            && p != ".."
+    };
+    let mut parts = path.split('/');
+    plain(target)
+        && parts.next() == Some("bin")
+        && parts.next() == Some(target)
+        && parts.next().is_some_and(plain)
+        && parts.next().is_none()
+}
+
 pub(super) fn valid_mod_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && !reserved_mod_id(id)
@@ -388,6 +411,16 @@ impl Internal {
 }
 
 impl Manifest {
+    /// The [`MANIFEST`] inside a native `.hnmod` (its content's), when it carries one.
+    pub fn of_bundle(path: &Path) -> Result<Self, String> {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let mut entry = zip.by_name(MANIFEST).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        let mut text = String::new();
+        (&mut entry).take(1 << 20).read_to_string(&mut text).map_err(|e| format!("{MANIFEST}: {e}"))?;
+        Self::parse(&text)
+    }
     pub fn parse(text: &str) -> Result<Self, String> {
         Self::parse_with(text, Rules::Current)
     }
@@ -610,6 +643,10 @@ impl Manifest {
                 || native.game.is_empty()
                 || !revision(&native.horizon)
                 || !revision(&native.mixins)
+                || !native
+                    .binaries
+                    .iter()
+                    .all(|(target, path)| binary_path(target, path))
             {
                 return Err(format!(
                     "{MANIFEST}: native requires game and exact revisions"
@@ -886,6 +923,12 @@ impl Package {
 
     /// Read a flat `.hmod` or project folder, without executing native code.
     pub fn read(path: &Path) -> Result<Self, String> {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("hnmod")) {
+            return Err(
+                "native mod (.hnmod): put it in the mods folder instead; on a phone it runs when it carries an Android build (docs/android-mods.md)"
+                    .into(),
+            );
+        }
         Self::read_with(path, Rules::Current)
     }
 
@@ -1058,6 +1101,10 @@ impl Package {
                 uses = true;
                 continue;
             }
+            // Prebuilt libraries (Android), checked against `[native] binaries` below.
+            if name.starts_with("bin/") {
+                continue;
+            }
             check_file(&name, mode, || Ok(&mut entry)).map_err(|e| e.to_string())?;
             if name == "icon.png" {
                 if icon.is_some() {
@@ -1099,6 +1146,28 @@ impl Package {
             wasm.check(&bytes).map_err(|e| e.to_string())?;
         }
         package.layouts = layouts.unwrap_or_default();
+        // Prebuilt libraries: every declared one is in the bundle, every `bin/` entry declared.
+        match &package.manifest.native {
+            Some(native) => {
+                for (target, path) in &native.binaries {
+                    if !binary_path(target, path)
+                        || !entries.iter().any(|(n, _, d)| n == path && !*d)
+                    {
+                        return Err(format!("missing prebuilt library {path}"));
+                    }
+                }
+                for (name, _, _) in &entries {
+                    if name.starts_with("bin/") && !native.binaries.values().any(|p| p == name) {
+                        return Err(format!("unexpected package path: {name}"));
+                    }
+                }
+            }
+            None => {
+                if entries.iter().any(|(n, _, _)| n.starts_with("bin/")) {
+                    return Err("bin/ entries need a [native] package".into());
+                }
+            }
+        }
         if package.has_source() || package.manifest.wasm.is_some() {
             let mut names = std::collections::HashSet::new();
             let mut source_count = 0usize;
@@ -1122,6 +1191,7 @@ impl Package {
                         && !(name == WASM && package.manifest.wasm.is_some())
                         && !name.starts_with("assets/")
                         && !name.starts_with("data/")
+                        && !name.starts_with("bin/")
                         && !source_file(&name)
                     {
                         return Err(format!("unexpected package path: {name}"));
@@ -1181,6 +1251,18 @@ impl Package {
         Ok(package)
     }
     /// Whether the mod at `path` (a `.hmod` or a folder) has a [`MANIFEST`].
+    /// The content of a native `.hnmod` that carries one (its [`MANIFEST`] beside `horizon-native.json`, and its
+    /// `assets/` and `data/`), as a package with no code: where the game opens the bundle's prebuilt library
+    /// (Android), it reads the content from the same file.
+    pub fn read_bundle_content(path: &Path) -> Result<Self, String> {
+        Ok(Package {
+            manifest: Manifest::of_bundle(path)?,
+            icon: None,
+            layouts: Default::default(),
+        })
+    }
+    /// Whether the mod at `path` (a `.hmod` or a folder) has a [`MANIFEST`]: content, or a legacy
+    /// WebAssembly mod. A `.hmod` holding only native code has none.
     pub fn has_manifest(path: &Path) -> bool {
         if path.is_dir() {
             return path.join(MANIFEST).is_file();
@@ -1487,7 +1569,11 @@ pub fn find(dir: &Path) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = read
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "hmod") || p.join(MANIFEST).is_file())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("hmod") || e.eq_ignore_ascii_case("hnmod"))
+                || p.join(MANIFEST).is_file()
+        })
         .collect();
     found.sort();
     found

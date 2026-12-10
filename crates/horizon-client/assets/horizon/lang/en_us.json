@@ -362,6 +362,7 @@
   "horizon.hdr.look.vanilla": "Vanilla",
   "Horizon: light sources and the sun shine past white. Vanilla: just as SDR.": "Horizon: light sources and the sun shine past white. Vanilla: just as SDR.",
   "Battery Mode": "Battery Mode",
+  "Fast Opaque Pass": "Fast Opaque Pass",
   "Graphics API": "Graphics API",
   "Translucent Batching": "Translucent Batching",
   "Performance Overlay": "Performance Overlay",
@@ -470,6 +471,7 @@
   "Shows when the world saves.": "Shows when the world saves.",
   "Shows attack cooldown.": "Shows attack cooldown.",
   "60 FPS cap (30 in menus or unfocused), half the workers: less power.": "60 FPS cap (30 in menus or unfocused), half the workers: less power.",
+  "Draws solid blocks before leaves and grass: faster terrain.": "Draws solid blocks before leaves and grass: faster terrain.",
   "Threads that generate, light and mesh chunks. Next start.": "Threads that generate, light and mesh chunks. Next start.",
   "Vulkan, then DirectX 12 (Windows) or OpenGL (Linux) where it fails. Next start.": "Vulkan, then DirectX 12 (Windows) or OpenGL (Linux) where it fails. Next start.",
   "Water and glass in one buffer: fewer draw calls, a bit more VRAM. Next start.": "Water and glass in one buffer: fewer draw calls, a bit more VRAM. Next start.",
@@ -1333,4 +1335,6 @@
   "horizon.graphics.os_energy_saver": "The OS's energy saver is on: the system's own switch, which these settings don't set.",
   "horizon.graphics.os_thermal_limit": "The OS is holding the CPU below full speed to stay cool, which slows this game too.",
   "Coarse distant terrain in local worlds.": "Coarse distant terrain in local worlds."
+  "horizon.mods.not_built_phone": " (PC only)",
+  "horizon.mods.not_built_phone.tip": "A native mod (.hnmod) is compiled into the game by the PC launcher, so a phone can't run it. Use the mod's .hmod file if it has one, or play it on a PC."
 }

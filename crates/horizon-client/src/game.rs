@@ -82,6 +82,45 @@ fn pack_files(world_tables: &Option<WorldTables>) -> horizon_world::loot::PackOv
     }
 }
 include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
+#[cfg(target_os = "android")]
+mod android_ime;
+#[cfg(target_os = "android")]
+mod android_input;
+mod local_skin;
+mod prebuilt_mods;
+mod sdk_mods;
+mod touch;
+
+/// The event loop; on Android it needs the activity `android_main` was given.
+pub(in crate::game) fn new_event_loop() -> std::result::Result<EventLoop<()>, winit::error::EventLoopError>
+{
+    #[cfg(target_os = "android")]
+    {
+        use winit::platform::android::EventLoopBuilderExtAndroid;
+        let app = ANDROID_APP.get().expect("android_main sets the activity").clone();
+        android_input::install();
+        EventLoop::builder().with_android_app(app).build()
+    }
+    #[cfg(not(target_os = "android"))]
+    EventLoop::new()
+}
+
+/// The activity the Android entry point (`android_main.rs`) was started with.
+#[cfg(target_os = "android")]
+pub static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
+    std::sync::OnceLock::new();
+
+/// The activity is stopped (Home or another app). The loop waits instead of spinning.
+#[cfg(target_os = "android")]
+pub static ANDROID_BACKGROUND: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Quit Game ended the native loop. Ask the activity to die so the next launch
+/// is a new process, not a resumed black window.
+#[cfg(target_os = "android")]
+pub fn finish_activity() {
+    android_ime::quit();
+}
 mod host;
 mod native_hooks;
 use editor_overlay::EditorOverlay;
@@ -176,7 +215,9 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     error::EventLoopError,
-    event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{
+        DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+    },
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{CursorGrabMode, Window, WindowId},
@@ -1230,6 +1271,8 @@ struct Game<'a> {
     last_input: Instant,
     /// Controllers (Horizon's own).
     pad: pad::Pads,
+    /// Fingers on a touch screen (Android).
+    touch: touch::Touches,
     /// The registered input source, this player's own (`None`: the pad modules answer).
     input_source: Option<Box<dyn horizon_client::input_source::InputSource>>,
     frames: u64,
@@ -1781,6 +1824,7 @@ struct Game<'a> {
     pvp: pvp::PvpState,
     /// Horizon mods (`game/modding/mods/mod.rs`), none running unless turned on.
     mods: mods::ModsState,
+    prebuilt: prebuilt_mods::PrebuiltMods,
     /// The in-game browser's worker, separate from the cloneable reload inputs.
     mod_jobs: mod_browser::Jobs,
     /// Every item and recipe, for mods (`game/modding/native_recipes.rs`), made once.
@@ -1814,6 +1858,10 @@ struct Game<'a> {
     /// This frame's view frustum, for culling entities and block entities.
     view_frustum: Option<horizon_client::gfx::JoinedFrusta>,
     occlusion: entity_culling::EntityOcclusion,
+    /// Occlusion culls this frame: entity models, name tags.
+    cull_counts: std::cell::Cell<[u32; 2]>,
+    /// The last whole frame's: culls (as above) and HUD draw runs, for the FPS line.
+    perf_counts: [u32; 3],
     async_particle_culler: RefCell<particle_culling::ParticleAsyncState>,
     /// A scripted flight from the control socket (`fly`).
     flight: Option<control::Flight>,
@@ -2156,6 +2204,8 @@ struct Game<'a> {
     fangs: fangs::FangState,
     /// The local player as a model (third person, the inventory).
     player_model: Option<Mob>,
+    /// The player's own skin file (`local_skin`).
+    local_skin: local_skin::LocalSkin,
     block_entity_tick_key: Option<block_entity_tick_items::Key>,
     block_entity_tick_items: Option<Box<block_entity_tick_items::Scope>>,
     wasm_dispatch_failures: std::rc::Rc<std::cell::Cell<u64>>,
@@ -2388,6 +2438,10 @@ impl Game<'_> {
             let [x, y, z] = e.position;
             let eye = [x, y + f64::from(e.eye_height), z];
             return Some((eye, pick_view_vector(e.y_rot, e.x_rot)));
+        }
+        // Touch aiming (Android): the ray through the touched point, not the screen's centre.
+        if let Some(dir) = self.touch_aim_dir() {
+            return Some((self.eye_position()?, dir));
         }
         Some((self.eye_position()?, pick_view_vector(self.yaw, self.pitch)))
     }
@@ -5065,6 +5119,7 @@ impl Game<'_> {
         self.frame_graph
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
+        self.draw_touch_controls(batch);
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
@@ -5234,6 +5289,7 @@ impl Game<'_> {
             if self.camera_type.is_first_person()
                 && (!spectator || self.spectator_crosshair())
                 && !self.debug_crosshair()
+                && !self.touch_hides_crosshair()
                 && !self.overlay_holds_view()
             {
                 let attack = (indicator == 1).then_some(strength);
@@ -8763,6 +8819,12 @@ impl Game<'_> {
             camera.y.floor() as i32,
             camera.z.floor() as i32,
         ];
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_opaque_split(self.settings.horizon.opaque_split);
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_opaque_split(self.settings.horizon.opaque_split);
+        }
         // The camera inside an opaque block sees nothing through it: disable.
         let cave_culling = self.settings.horizon.cave_culling
             && !self
@@ -9513,6 +9575,16 @@ impl Game<'_> {
     fn prepare_frame_hud(&mut self, size: [u32; 2]) -> HudBatch {
         let mut hud = std::mem::replace(&mut self.hud_batch, HudBatch::scratch([1, 1]));
         horizon_client::spans::time("hud", || self.hud_into(size, &mut hud));
+        // Draw runs the HUD batch goes out in: one per blend change (FPS line).
+        self.perf_counts[2] = {
+            let n = hud.vertices.len() as u32;
+            let (mut runs, mut at) = (0u32, 0u32);
+            for (range, _) in &hud.blends {
+                runs += u32::from(range.start > at) + 1;
+                at = range.end;
+            }
+            runs + u32::from(n > at)
+        };
         self.flush_ime(&mut hud);
         self.native_gui_render_post(&mut hud, self.ui.hide_gui, self.focused);
         self.resolve_inline_profiles(&hud.inline_profiles);
@@ -10966,6 +11038,7 @@ impl Game<'_> {
                     let advance_frame = !exporting || step.is_some();
                     if advance_frame {
                         self.frame_ticks = elapsed.as_secs_f32() * 20.0;
+                        horizon_threads::frame_hint(elapsed);
                         self.upload_pace.frame(elapsed);
                         self.studio_fly(elapsed);
                         // Arrow-key camera controls belong to gameplay; chat and
@@ -11492,6 +11565,7 @@ impl<'a> Game<'a> {
             previous: now,
             last_input: now,
             pad: Default::default(),
+            touch: Default::default(),
             input_source: play_input::input_source(role),
             frames: 0,
             glint_frame: Default::default(),
@@ -11808,6 +11882,9 @@ impl<'a> Game<'a> {
             extras: Default::default(),
             pvp: Default::default(),
             mods: mod_sources,
+            prebuilt: Default::default(),
+            cull_counts: std::cell::Cell::new([0; 2]),
+            perf_counts: [0; 3],
             mod_jobs: Default::default(),
             recipe_tables: Default::default(),
             panel: Default::default(),
@@ -11981,6 +12058,7 @@ impl<'a> Game<'a> {
             requested_camera_type: Default::default(),
             fangs: Default::default(),
             player_model: None,
+            local_skin: Default::default(),
         };
         game.reset_entity_residency();
         Ok(game)

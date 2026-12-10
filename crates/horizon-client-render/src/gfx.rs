@@ -2343,6 +2343,15 @@ fn requested_split() -> Option<u32> {
         .and_then(|v| v.parse().ok())
         .filter(|&n| (1..=SPRITE_SPLIT).contains(&n))
 }
+/// Fast Opaque Pass on Android (`Renderer::set_opaque_split`).
+static ANDROID_SPLIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Solid terrain in two passes (`Renderer::opaque_split`).
+fn split_solid_on(backend: wgpu::Backend, no_gpu_culling: bool) -> bool {
+    backend == wgpu::Backend::Metal
+        || (cfg!(target_os = "android")
+            && no_gpu_culling
+            && ANDROID_SPLIT.load(std::sync::atomic::Ordering::Relaxed))
+}
 fn adapter_requested_split(info: &wgpu::AdapterInfo, asked: Option<u32>, n: u32) -> Option<u32> {
     // Metal can fail on big mipmapped arrays (#8471): 512 layers each, more only for n > 8 x 512.
     asked.or((info.backend == wgpu::Backend::Metal).then(|| n.div_ceil(SPRITE_ARRAYS).max(512)))
@@ -4840,7 +4849,7 @@ impl Renderer {
         // Apple's tiled GPUs draw solid terrain in two passes (`split_solid`):
         // meshes put all their opaque quads first, so each pass draws its part
         // in a run or two. Other Metal devices (Intel, AMD) draw one pass.
-        crate::mesher::group_parts(tiled_solid_gpu(&adapter.get_info()));
+        crate::mesher::group_parts(tiled_solid_gpu(&adapter.get_info()) || cfg!(target_os = "android"));
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
         let arena = arena::Arena::new(
             &device,
@@ -5045,7 +5054,8 @@ impl Renderer {
             },
             mapped_at_creation: false,
         });
-        // HORIZON_GPU_CULL=0 turns occlusion culling off, `all` culls every
+        // HORIZON_GPU_CULL=0 turns occlusion culling off (Android: any other
+        // value turns it on), `all` culls every
         // frame however few its draws and little it hides, `shader` tests in
         // the fragment shader (`InShader`), `early` forces early-depth box
         // rasterization (`Early`) where supported (A/B checks).
@@ -5053,6 +5063,10 @@ impl Renderer {
         let adapter_info = adapter.get_info();
         let cull = cull::Cull::supported(&adapter, &device)
             .filter(|_| occlusion_culling_requested(&adapter_info, cull_env.as_deref().ok()))
+            // Off on Android unless asked for (HORIZON_GPU_CULL=1): on mobile
+            // tilers (Adreno) its box test let sections drop out for a frame
+            // or a few after a block changed, showing through terrain.
+            .filter(|_| !cfg!(target_os = "android") || cull_env.is_ok())
             .map(|depth_test| match cull_env.as_deref() {
                 Ok("shader") => cull::DepthTest::InShader,
                 Ok("early")
@@ -5750,6 +5764,25 @@ impl Renderer {
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             self.surface.take().and_then(|s| Arc::try_unwrap(s).ok());
     }
+    /// Android: the native window is destroyed while the app is in the
+    /// background; the surface made from it goes with it.
+    pub fn lose_surface(&mut self) {
+        self.surface = None;
+        *self
+            .spare_surface
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.suspended = true;
+    }
+    /// Android: a new native window after `lose_surface`.
+    pub fn regain_surface(&mut self) -> Result<()> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        self.recreate_surface()?;
+        self.suspended = self.config.width == 0 || self.config.height == 0;
+        Ok(())
+    }
     /// Reattach a window after surface loss or a failed renderer replacement.
     pub fn recreate_surface(&mut self) -> Result<()> {
         self.queue.wait();
@@ -5905,6 +5938,19 @@ impl Renderer {
     /// Whether solid quads facing away from the eye are left out.
     pub fn section_sides(&self) -> bool {
         self.sides_on
+    }
+    /// Whether opaque terrain draws first, apart from cutout terrain (Fast Opaque
+    /// Pass): always on Metal, the setting on Android, off elsewhere.
+    pub fn opaque_split(&self) -> bool {
+        self.split_solid()
+    }
+    /// Fast Opaque Pass on Android: solid terrain in two passes, the opaque one with
+    /// no discard, so a tiler keeps its hidden surface removal for most of the world.
+    pub fn set_opaque_split(&mut self, on: bool) {
+        ANDROID_SPLIT.store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn split_solid(&self) -> bool {
+        split_solid_on(self.info.backend, self.gpu_culling.is_none())
     }
     /// Switches leaving out solid quads facing away, for A/B checks.
     pub fn set_section_sides(&mut self, on: bool) {
@@ -8528,6 +8574,7 @@ impl Renderer {
     }
     #[horizon_mod_api_macros::replaceable]
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        crate::sdk_post::capture(frame);
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
         if self.device_lost() {
@@ -9836,7 +9883,7 @@ impl Renderer {
         // then the cutout ones (`Part`), each solid pass drawing its own:
         // `[..opaque_draws]`, then the rest; phase 2 likewise. A fading list's
         // quads all draw in the cutout pass.
-        let split_solid = tiled_solid_gpu(&self.info) && !msaa_on;
+        let split_solid = (tiled_solid_gpu(&self.info) && !msaa_on) || split_solid_on(self.info.backend, self.gpu_culling.is_none());
         let parts = |fading: bool| -> &'static [(u8, Quads)] {
             match (split_solid, fading) {
                 (false, _) => &[(0, Quads::All)],
@@ -11640,7 +11687,7 @@ impl Renderer {
         // Two solid passes only where a discard costs the GPU its hidden surface
         // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
         // would double the solid draw calls and vertex work for nothing.
-        let split_solid = tiled_solid_gpu(&self.info) && !msaa_on;
+        let split_solid = (tiled_solid_gpu(&self.info) && !msaa_on) || split_solid_on(self.info.backend, self.gpu_culling.is_none());
         let translucent_pipeline = material.map_or(&self.translucent, |m| m.translucent);
         let pack_flat = material.and_then(|m| m.flat);
         let pack_flat_msaa = material

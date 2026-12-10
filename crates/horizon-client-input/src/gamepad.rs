@@ -81,7 +81,7 @@ impl Button {
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.name() == name)
     }
-    fn bit(self) -> u32 {
+    pub fn bit(self) -> u32 {
         1 << self as u32
     }
     /// The face button that plays this one's part on a Nintendo pad going by its letters
