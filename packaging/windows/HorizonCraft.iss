@@ -14,7 +14,9 @@
   #define Arch "x64"
 #endif
 #if Arch == "arm64"
-  #define ArchIds "arm64compatible"
+  ; "arm64compatible" needs Inno Setup 6.5+; Chocolatey on the GH runners
+  ; ships older, so use the plain native identifier (CI-verified).
+  #define ArchIds "arm64"
 #elif Arch == "x64"
   #define ArchIds "x64compatible"
 #else
@@ -69,11 +71,11 @@ Source: "{#SourceDir}\README-WINDOWS-VR.md"; DestDir: "{app}"; Flags: ignorevers
 Source: "prepare-install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autodesktop}\HorizonCraft VR"; Filename: "{app}\horizon-client.exe"; Parameters: --resources "{app}\resources" --game-dir "{app}\game"; WorkingDir: "{app}"; IconFilename: "{app}\horizon-client.exe"; Comment: "HorizonCraft VR"
-Name: "{autostartmenu}\HorizonCraft VR\HorizonCraft VR"; Filename: "{app}\horizon-client.exe"; Parameters: --resources "{app}\resources" --game-dir "{app}\game"; WorkingDir: "{app}"; IconFilename: "{app}\horizon-client.exe"; Comment: "HorizonCraft VR"
+Name: "{autodesktop}\HorizonCraft VR"; Filename: "{app}\horizon-client.exe"; Parameters: "--resources ""{app}\resources"" --game-dir ""{app}\game"""; WorkingDir: "{app}"; IconFilename: "{app}\horizon-client.exe"; Comment: "HorizonCraft VR"
+Name: "{autostartmenu}\HorizonCraft VR\HorizonCraft VR"; Filename: "{app}\horizon-client.exe"; Parameters: "--resources ""{app}\resources"" --game-dir ""{app}\game"""; WorkingDir: "{app}"; IconFilename: "{app}\horizon-client.exe"; Comment: "HorizonCraft VR"
 
 [Run]
 ; Best-effort: prepares resources from the user's own Minecraft 26.3.
 ; prepare-install.ps1 always exits 0 so a machine without Minecraft/Java
 ; still gets a successful install; see PLAY.txt for the manual step.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: -NoProfile -ExecutionPolicy Bypass -File "{app}\prepare-install.ps1" -AppDir "{app}" -ResourcesDir "{app}\resources"; WorkingDir: "{app}"; Flags: waituntilidle; StatusMsg: "Preparing Horizon resources from your Minecraft 26.3..."; Description: "Prepare Horizon resources now (needs Minecraft 26.3 played once from the official launcher)"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\prepare-install.ps1"" -AppDir ""{app}"" -ResourcesDir ""{app}\resources"""; WorkingDir: "{app}"; Flags: waituntilidle; StatusMsg: "Preparing Horizon resources from your Minecraft 26.3..."; Description: "Prepare Horizon resources now (needs Minecraft 26.3 played once from the official launcher)"
