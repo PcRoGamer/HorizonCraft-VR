@@ -53,7 +53,7 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --locked --target ${{ matrix.target }} `
-            -p horizon-client -p horizon-client-lib --bin horizon-client --bin horizon-ctl `
+            -p horizon-game --bin horizon-client -p horizon-client-lib --bin horizon-ctl `
             -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 
       - name: Verify PE architecture and imports
