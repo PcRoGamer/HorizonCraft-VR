@@ -37,6 +37,10 @@ jobs:
             # falls back to flat mode if no headset runtime answers.
             loader_path: ARM64_uwp/bin/openxr_loader.dll
     runs-on: ${{ matrix.runner }}
+    env:
+      # Static MSVC CRT, as in game-build.yml/ci.yml: release binaries must
+      # not import VCRUNTIME140.dll (tools/check_imports.py).
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
 
