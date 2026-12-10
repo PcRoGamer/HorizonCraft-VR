@@ -1152,12 +1152,6 @@ fn sort_with_compact_limit(
             looks.clear();
             looks.extend_from_slice(sorted_looks);
         }
-        if looks.len() == quads_len {
-            let sorted_looks = &mut scratch.looks;
-            sorted_looks.clear();
-            sorted_looks.extend(keys.iter().map(|&k| looks[(k & 0xFF_FFFF) as usize]));
-            std::mem::swap(looks, sorted_looks);
-        }
     }
     Sides {
         ends: slot_ends,

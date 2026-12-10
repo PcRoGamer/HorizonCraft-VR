@@ -461,6 +461,22 @@ async fn open_device_with(
     allow_cpu: bool,
     active_api: &std::sync::Mutex<GraphicsApi>,
 ) -> Result<Opened> {
+    // A headset (OpenXR): try Vulkan first, through the runtime's own instance
+    // (`horizon_xr::instance_and_adapter` in `open_backend`).
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    let xr_first;
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    let order: &[wgpu::Backends] = if order.contains(&wgpu::Backends::VULKAN)
+        && order.first() != Some(&wgpu::Backends::VULKAN)
+        && horizon_xr::headset_available()
+    {
+        xr_first = std::iter::once(wgpu::Backends::VULKAN)
+            .chain(order.iter().copied().filter(|&b| b != wgpu::Backends::VULKAN))
+            .collect::<Vec<_>>();
+        &xr_first
+    } else {
+        order
+    };
     let mut failures = Vec::new();
     for (attempt, backends) in order.iter().copied().enumerate() {
         if let Ok(mut guard) = active_api.lock() {
@@ -569,11 +585,30 @@ async fn open_backend(
             dx12_compiler,
         ))
     };
-    let instance = open(wgpu::Dx12Compiler::Fxc);
-    let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
-        Ok(found) => found,
-        Err(NoDevice::Failed(e)) => return Err(NoDevice::Failed(format!("{name} surface: {e}"))),
-        Err(NoDevice::NoAdapter(e)) => return Err(NoDevice::NoAdapter(format!("{name}: {e}"))),
+    // A headset: OpenXR makes the Vulkan instance and picks the GPU, and the frames go to
+    // its eyes instead of a window surface (crates/horizon-xr).
+    #[cfg(any(target_os = "android", target_os = "windows"))]
+    let xr_opened = if backends.contains(wgpu::Backends::VULKAN) {
+        horizon_xr::instance_and_adapter()
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    let xr_opened: Option<(wgpu::Instance, wgpu::Adapter)> = None;
+    let (instance, surface, adapter) = if let Some((instance, adapter)) = xr_opened {
+        (instance, None, adapter)
+    } else {
+        let instance = open(wgpu::Dx12Compiler::Fxc);
+        let (surface, adapter) = match surface_and_adapter(&instance, window, offscreen).await {
+            Ok(found) => found,
+            Err(NoDevice::Failed(e)) => {
+                return Err(NoDevice::Failed(format!("{name} surface: {e}")))
+            }
+            Err(NoDevice::NoAdapter(e)) => {
+                return Err(NoDevice::NoAdapter(format!("{name}: {e}")))
+            }
+        };
+        (instance, surface, adapter)
     };
     // NoAdapter, so `open_with_retry` asks again: with the non-conformant
     // adapters shown, wgpu ranks a real GPU (hasvk on Ivy Bridge or Haswell)

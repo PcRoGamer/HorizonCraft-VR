@@ -557,18 +557,27 @@ pub fn headset_available() -> bool {
     if std::env::var("HORIZON_XR").as_deref() == Ok("0") {
         return false;
     }
-    let Ok(entry) = load_desktop_entry() else {
-        return false;
+    let entry = match load_desktop_entry() {
+        Ok(entry) => entry,
+        Err(e) => {
+            log::warn!("Horizon VR: OpenXR loader probe failed: {e}");
+            return false;
+        }
     };
-    let Ok(available) = entry.enumerate_extensions() else {
-        return false;
+    let available = match entry.enumerate_extensions() {
+        Ok(available) => available,
+        Err(e) => {
+            log::warn!("Horizon VR: OpenXR extension enumeration failed: {e}");
+            return false;
+        }
     };
     if !available.khr_vulkan_enable {
+        log::warn!("Horizon VR: runtime does not offer XR_KHR_vulkan_enable");
         return false;
     }
     let mut wanted = xr::ExtensionSet::default();
     wanted.khr_vulkan_enable = true;
-    let Ok(instance) = entry.create_instance(
+    let instance = match entry.create_instance(
         &xr::ApplicationInfo {
             application_name: "Horizon",
             application_version: 1,
@@ -579,10 +588,20 @@ pub fn headset_available() -> bool {
         &wanted,
         &[],
         &(),
-    ) else {
-        return false;
+    ) {
+        Ok(instance) => instance,
+        Err(e) => {
+            log::warn!("Horizon VR: OpenXR instance probe failed: {e}");
+            return false;
+        }
     };
-    instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY).is_ok()
+    match instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY) {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn!("Horizon VR: no headset system from the OpenXR runtime: {e}");
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
