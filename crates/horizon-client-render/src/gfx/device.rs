@@ -97,9 +97,9 @@ pub(crate) fn backend_order(
     }
     let windows = os == "windows";
     match api {
-        GraphicsApi::Auto if windows && arch == "aarch64" => {
-            vec![Backends::DX12, Backends::VULKAN, Backends::GL]
-        }
+        // Windows ARM64 (Snapdragon/Adreno) measured: Vulkan is ~1.8x DX12 there
+        // (22.5 -> 40.2 FPS with a native shader pack at 2880x1620), so Auto tries
+        // Vulkan first as on x86_64 Windows; failures still fall through to DX12.
         GraphicsApi::Auto if windows => vec![Backends::VULKAN, Backends::DX12, Backends::GL],
         GraphicsApi::Auto => vec![Backends::VULKAN, Backends::GL],
         GraphicsApi::Dx12 if windows => vec![Backends::DX12],
