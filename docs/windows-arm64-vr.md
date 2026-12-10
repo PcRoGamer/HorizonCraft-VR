@@ -7,7 +7,11 @@ This fork extends **HorizonCraft VR** (`crates/horizon-xr`, `crates/horizon-clie
 - **OS:** Windows 11 on ARM (e.g., Snapdragon X Elite / X Plus) or Windows 10/11 x64
 - **OpenXR Runtime:** Virtual Desktop Streamer with **OpenXR Runtime** set to **VDXR** (or SteamVR / Oculus OpenXR)
 - **OpenXR Loader:** `openxr_loader.dll` (ARM64 for Windows on ARM, x64 for x64) placed next to `horizon-client.exe`, on `PATH`, or pointed to via `HORIZON_OPENXR_LOADER`
-- **Minecraft: Java Edition** account (same as standalone Quest)
+- **Minecraft: Java Edition** account (same as standalone Quest). The
+  one-click installer needs no local Minecraft or Java install: its final
+  step runs `horizon-prepare device`, which downloads the pinned 26.3 files
+  from Mojang (SHA-1 checked) and unpacks them with `horizon-derived.zip`
+  from the release — the same split as Android's first-run setup.
 
 ## Building from source (Windows on ARM64)
 

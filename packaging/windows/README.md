@@ -17,14 +17,19 @@ contract between the staging layout and the script.
   - `--game-dir "%LOCALAPPDATA%\HorizonCraft-VR\game"`
   - working directory `%LOCALAPPDATA%\HorizonCraft-VR\`, so a bundled
     arch-matched `openxr_loader.dll` loads immediately.
-- As the final step the installer runs `prepare-install.ps1`, which fetches
-  the pinned server jar (SHA-1 from `research-lock.json`, same as upstream
-  `horizon-prepare vr-pack`) and runs
-  `horizon-prepare.exe --prepare --server-jar server.jar --output …\resources`.
-  This is **best-effort**: it needs your own Minecraft 26.3 played once from
-  the official launcher plus the Java runtime `research-lock.json` pins; if
-  those are absent the install still succeeds and `PLAY.txt` explains how to
-  prepare later. Nothing of Mojang's is redistributed by the installer.
+- As the final step the installer runs `prepare-install.ps1`, which first
+  runs `horizon-prepare.exe device` — the Android first-run flow: download
+  the pinned Minecraft 26.3 files straight from Mojang (every SHA-1 checked
+  against `research-lock.json`, ~700 MB) and unpack them with
+  `horizon-derived.zip` from this fork's latest Windows release. **No Java
+  runtime and no launcher install needed.** If that fails, it falls back to
+  fetching the pinned server jar and running `--prepare` against your own
+  Minecraft install (which then needs Minecraft 26.3 played once from the
+  official launcher plus the Java runtime `research-lock.json` pins).
+  Either way it is **best-effort**: preparation problems never fail the
+  install, and `PLAY.txt` explains the manual step. Nothing of Mojang's is
+  redistributed by the installer itself; the derived pack is published as a
+  release asset like the Android builds' `HORIZON_DERIVED_URL` pack.
 - Upgrades overwrite only program files; `resources\` and `game\` (saves,
   options) are preserved and also kept on uninstall.
 

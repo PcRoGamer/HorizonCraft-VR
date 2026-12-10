@@ -133,8 +133,52 @@ jobs:
           name: HorizonCraft-VR-Setup-${{ matrix.arch }}
           path: dist-installer-${{ matrix.arch }}/HorizonCraft-VR-Setup-${{ matrix.arch }}.exe
 
+  # The derived pack (what only the Java exporters make), for the
+  # installer's no-Java preparation (horizon-prepare device). Arch
+  # independent, made once: assemble Mojang's files, run vr-pack with
+  # JDK 25. Failure here never blocks installers (they fall back to
+  # preparing from the player's own Minecraft install).
+  derived-pack:
+    continue-on-error: true
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Assemble the pinned Minecraft files from Mojang
+        shell: pwsh
+        run: |
+          python tools/assemble_minecraft.py --dir derived-work/minecraft --server-jar derived-work/server.jar
+
+      - name: Build horizon-prepare
+        shell: pwsh
+        run: cargo build --release --locked -p horizon-prepare
+
+      - name: Make horizon-derived.zip (vr-pack)
+        shell: pwsh
+        run: |
+          $env:HORIZON_MINECRAFT_DIR = "$PWD/derived-work/minecraft"
+          $env:HORIZON_SERVER_JAR = "$PWD/derived-work/server.jar"
+          "" | & target/release/horizon-prepare.exe vr-pack
+          if (-not (Test-Path horizon-derived.zip)) { throw "horizon-derived.zip not produced" }
+          Get-Item horizon-derived.zip | Select-Object Length
+
+      - name: Upload derived pack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-derived
+          path: horizon-derived.zip
+
   release-windows:
-    needs: build-windows
+    needs: [build-windows, derived-pack]
     # Publish whatever architecture(s) built: x64 ships even if arm64 fails
     # (matrix is fail-fast: false). Never on pull requests.
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -155,8 +199,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mapfile -t assets < <(find artifacts -type f \( -name 'HorizonCraft-VR-Setup-*.exe' -o -name 'HorizonCraft-VR-windows-*.zip' \) | sort)
+          mapfile -t assets < <(find artifacts -type f \( -name 'HorizonCraft-VR-Setup-*.exe' -o -name 'HorizonCraft-VR-windows-*.zip' -o -name 'horizon-derived.zip' \) | sort)
           echo "Release assets:"; printf '%s\n' "${assets[@]}"
+          if ! printf '%s\n' "${assets[@]}" | grep -q 'horizon-derived.zip'; then
+            echo "::warning::no derived pack artifact; installers will fall back to Java preparation"
+          fi
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "::error::no installer or portable-zip artifacts were produced"
             exit 1

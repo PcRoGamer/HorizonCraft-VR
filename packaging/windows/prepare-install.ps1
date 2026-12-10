@@ -1,22 +1,46 @@
 # Best-effort resource preparation run by the HorizonCraft VR installer.
-# Mirrors upstream `horizon-prepare vr-pack` (crates/horizon-prepare/src/vr_pack.rs):
-# fetch the pinned Minecraft server jar from Mojang (SHA-1 checked by the
-# preparation itself), then run horizon-prepare against the officially
-# installed Minecraft 26.3. Always exits 0: machines without Minecraft 26.3
-# played once via the official launcher, or without the pinned Java runtime,
-# still get a successful install; PLAY.txt documents the manual step.
+# First choice is the device flow (horizon-prepare device, as on Android):
+# download the pinned Minecraft 26.3 files straight from Mojang (SHA-1
+# checked against research-lock.json) and unpack them with
+# horizon-derived.zip from this fork's latest Windows release — no Java
+# runtime and no launcher install needed on this machine. If that fails
+# (offline, link moved), fall back to preparing from the player's own
+# Minecraft install with Java (mirrors upstream `horizon-prepare vr-pack`:
+# fetch the pinned server jar, then --prepare).
+# Always exits 0: machines without Minecraft 26.3 or without the pinned
+# Java runtime still get a successful install; PLAY.txt documents the
+# manual step.
 param(
     [string]$AppDir = $PSScriptRoot,
     [string]$ResourcesDir = ""
 )
 $ErrorActionPreference = "Continue"
 
+if (-not $ResourcesDir) { $ResourcesDir = Join-Path $AppDir "resources" }
+$prepare = Join-Path $AppDir "horizon-prepare.exe"
+if (-not (Test-Path $prepare)) {
+    Write-Host "error: horizon-prepare.exe not found in $AppDir"
+    exit 0
+}
+
 try {
-    if (-not $ResourcesDir) { $ResourcesDir = Join-Path $AppDir "resources" }
+    $derivedUrl = "https://github.com/PcRoGamer/HorizonCraft-VR/releases/latest/download/horizon-derived.zip"
+    Write-Host "Preparing Horizon resources: downloading the pinned game files from Mojang and the derived pack..."
+    Write-Host "(about 700 MB; no Java or Minecraft install needed)"
+    & $prepare device --root $AppDir --output $ResourcesDir --derived $derivedUrl
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Done: resources prepared in $ResourcesDir"
+        exit 0
+    }
+    Write-Host "error: device preparation did not finish (exit $LASTEXITCODE); trying your Minecraft install instead..."
+}
+catch {
+    Write-Host "error: device preparation skipped: $_; trying your Minecraft install instead..."
+}
+
+try {
     $lockPath = Join-Path $AppDir "research-lock.json"
-    $prepare = Join-Path $AppDir "horizon-prepare.exe"
     if (-not (Test-Path $lockPath)) { Write-Host "error: research-lock.json not found in $AppDir"; exit 0 }
-    if (-not (Test-Path $prepare)) { Write-Host "error: horizon-prepare.exe not found in $AppDir"; exit 0 }
 
     $lock = Get-Content $lockPath -Raw | ConvertFrom-Json
     $sha1 = $lock.minecraft.server_sha1
