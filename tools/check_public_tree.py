@@ -45,6 +45,9 @@ def prohibited(path):
     # Original Horizon mod sources may also be tracked.
     if parsed.suffix == ".java" and path.startswith(("mods/horizon/src/", "mods/horizon-lab/src/")):
         return not ("/dev/horizonlab/" in path)
+    # The Android fork's own JNI glue (activities, the IME bridge): original files, no game code.
+    if parsed.suffix == ".java" and path.startswith("packaging/android/"):
+        return False
     return (
         bool(parsed.parts and parsed.parts[0] in PRIVATE_ROOTS)
         or parsed.suffix.lower() in PRIVATE_EXTENSIONS
