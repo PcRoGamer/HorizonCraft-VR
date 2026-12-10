@@ -15,6 +15,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License MIT"></a>
 </p>
 
+> **Windows on ARM64 + Virtual Desktop (this fork):** download the one-click installer from the [latest Windows release](https://github.com/PcRoGamer/HorizonCraft-VR/releases/latest) — `HorizonCraft-VR-Setup-x64.exe` for Windows x64 or `HorizonCraft-VR-Setup-arm64.exe` for Windows on ARM64 — then launch **HorizonCraft VR** from the Desktop or Start Menu. You need your own Minecraft: Java Edition 26.3, played once from the official launcher; no account is required to launch. See `docs/windows-arm64-vr.md`.
+
 > **Unofficial fan project.** Not affiliated with, endorsed by or connected to Mojang, Microsoft or Meta.
 > You need to **own Minecraft: Java Edition**. This repository and its releases contain **no Mojang files**: the app
 > downloads them from Mojang on the headset.

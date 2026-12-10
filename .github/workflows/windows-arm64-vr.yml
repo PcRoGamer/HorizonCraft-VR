@@ -3,8 +3,20 @@ name: Windows VR Build (x64 & ARM64)
 on:
   push:
     branches: [vr, windows-arm64-vd]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-vr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Pinned Khronos OpenXR loader release (packaging/windows/README.md).
+  OPENXR_VERSION: "1.1.65"
 
 jobs:
   build-windows:
@@ -15,9 +27,15 @@ jobs:
           - arch: x64
             target: x86_64-pc-windows-msvc
             runner: windows-latest
+            loader_path: x64/bin/openxr_loader.dll
           - arch: arm64
             target: aarch64-pc-windows-msvc
             runner: windows-11-vs2026-arm
+            # Khronos ships no desktop ARM64 loader in the Windows SDK zip;
+            # ARM64_uwp is its only ARM64 build. It still discovers runtimes
+            # via XR_RUNTIME_JSON / the ActiveRuntime key, and the client
+            # falls back to flat mode if no headset runtime answers.
+            loader_path: ARM64_uwp/bin/openxr_loader.dll
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +58,7 @@ jobs:
           python tools/check_pe_arch.py ${{ matrix.arch }} target/${{ matrix.target }}/release/horizon-client.exe target/${{ matrix.target }}/release/horizon-ctl.exe target/${{ matrix.target }}/release/horizon-prepare.exe target/${{ matrix.target }}/release/horizon-server.exe
           python tools/check_imports.py target/${{ matrix.target }}/release/horizon-client.exe target/${{ matrix.target }}/release/horizon-ctl.exe target/${{ matrix.target }}/release/horizon-prepare.exe target/${{ matrix.target }}/release/horizon-server.exe
 
-      - name: Package Windows ${{ matrix.arch }} archive
+      - name: Stage Windows ${{ matrix.arch }} bundle
         shell: pwsh
         run: |
           $dir = "dist/horizoncraft-vr-windows-${{ matrix.arch }}"
@@ -49,11 +67,119 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/horizon-ctl.exe $dir/
           Copy-Item target/${{ matrix.target }}/release/horizon-prepare.exe $dir/
           Copy-Item target/${{ matrix.target }}/release/horizon-server.exe $dir/
+          Copy-Item research-lock.json $dir/
+          Copy-Item packaging/PLAY.txt $dir/
           Copy-Item docs/windows-arm64-vr.md $dir/README-WINDOWS-VR.md
-          Compress-Archive -Path "$dir/*" -DestinationPath "HorizonCraft-VR-windows-${{ matrix.arch }}.zip" -Force
 
-      - name: Upload artifact
+      - name: Fetch Khronos OpenXR loader (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $url = "https://github.com/KhronosGroup/OpenXR-SDK-Source/releases/download/release-$env:OPENXR_VERSION/openxr_loader_windows-$env:OPENXR_VERSION.zip"
+          curl.exe -fL --retry 3 -o openxr-sdk.zip $url
+          Expand-Archive openxr-sdk.zip -DestinationPath openxr-sdk -Force
+          $loader = "openxr-sdk/${{ matrix.loader_path }}"
+          if (-not (Test-Path $loader)) { throw "OpenXR loader not found in SDK zip: $loader" }
+          Copy-Item $loader "dist/horizoncraft-vr-windows-${{ matrix.arch }}/openxr_loader.dll"
+          Get-ChildItem "dist/horizoncraft-vr-windows-${{ matrix.arch }}" | Select-Object Name, Length
+
+      - name: Verify staged PE architecture (including loader)
+        shell: pwsh
+        run: |
+          $dir = "dist/horizoncraft-vr-windows-${{ matrix.arch }}"
+          python tools/check_pe_arch.py ${{ matrix.arch }} $dir/horizon-client.exe $dir/horizon-ctl.exe $dir/horizon-prepare.exe $dir/horizon-server.exe $dir/openxr_loader.dll
+
+      - name: Package Windows ${{ matrix.arch }} portable zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/horizoncraft-vr-windows-${{ matrix.arch }}/*" -DestinationPath "HorizonCraft-VR-windows-${{ matrix.arch }}.zip" -Force
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (Get-Command iscc -ErrorAction SilentlyContinue) { echo "iscc already present"; exit 0 }
+          choco install innosetup --no-progress -y
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            # Runners without Chocolatey (e.g. Windows ARM64): official installer.
+            Invoke-WebRequest "https://jrsoftware.org/download.php/is.exe" -OutFile "$env:TEMP\innosetup-installer.exe" -UseBasicParsing
+            & "$env:TEMP\innosetup-installer.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          }
+
+      - name: Compile HorizonCraft-VR-Setup-${{ matrix.arch }}.exe
+        shell: pwsh
+        run: |
+          $candidates = @("$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "C:\ProgramData\chocolatey\bin\iscc.exe")
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { $iscc = (Get-Command iscc -ErrorAction Stop).Source }
+          $stage = (Resolve-Path "dist/horizoncraft-vr-windows-${{ matrix.arch }}").Path
+          $out = Join-Path $PWD "dist-installer-${{ matrix.arch }}"
+          & $iscc "/DArch=${{ matrix.arch }}" "/DSourceDir=$stage" "/DOutputDir=$out" "packaging\windows\HorizonCraft.iss"
+          $setup = Join-Path $out "HorizonCraft-VR-Setup-${{ matrix.arch }}.exe"
+          if (-not (Test-Path $setup)) { throw "installer not produced: $setup" }
+          Get-Item $setup | Select-Object FullName, Length
+
+      - name: Upload portable zip artifact
         uses: actions/upload-artifact@v4
         with:
           name: HorizonCraft-VR-windows-${{ matrix.arch }}
           path: HorizonCraft-VR-windows-${{ matrix.arch }}.zip
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorizonCraft-VR-Setup-${{ matrix.arch }}
+          path: dist-installer-${{ matrix.arch }}/HorizonCraft-VR-Setup-${{ matrix.arch }}.exe
+
+  release-windows:
+    needs: build-windows
+    # Publish whatever architecture(s) built: x64 ships even if arm64 fails
+    # (matrix is fail-fast: false). Never on pull requests.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish/update the latest-windows-vr release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(find artifacts -type f \( -name 'HorizonCraft-VR-Setup-*.exe' -o -name 'HorizonCraft-VR-windows-*.zip' \) | sort)
+          echo "Release assets:"; printf '%s\n' "${assets[@]}"
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::no installer or portable-zip artifacts were produced"
+            exit 1
+          fi
+          cat > release-notes.md <<'EOF'
+          ## HorizonCraft VR for Windows (x64 & ARM64)
+
+          One-click installers (per-user, no admin prompt): download the
+          `HorizonCraft-VR-Setup-*.exe` matching your machine, run it, then
+          launch **HorizonCraft VR** from the Desktop or Start Menu
+          (Virtual Desktop / VDXR or any OpenXR runtime).
+
+          You need your own **Minecraft: Java Edition 26.3**, played once
+          from the official launcher — the installer prepares Horizon's
+          resources from it automatically where possible, and no Mojang
+          files are redistributed here. No Horizon/Microsoft account is
+          needed to launch: the client uses a local offline name.
+
+          Portable zips (`HorizonCraft-VR-windows-*.zip`) contain the same
+          binaries without the installer. Unofficial fan project, not
+          affiliated with Mojang, Microsoft or Meta. See
+          `docs/windows-arm64-vr.md` in the repository.
+          EOF
+          if gh release view latest-windows-vr >/dev/null 2>&1; then
+            gh release upload latest-windows-vr "${assets[@]}" --clobber
+            gh release edit latest-windows-vr --title "HorizonCraft VR for Windows (x64 & ARM64)" --notes-file release-notes.md
+          else
+            gh release create latest-windows-vr "${assets[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "HorizonCraft VR for Windows (x64 & ARM64)" \
+              --notes-file release-notes.md
+          fi
+          gh release view latest-windows-vr --json url,tagName,assets --jq '{url, tag: .tagName, assets: [.assets[].name]}'
