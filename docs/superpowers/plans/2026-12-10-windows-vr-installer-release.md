@@ -81,3 +81,24 @@
 - [ ] Step 2: Verify release assets exist with expected names/sizes via `gh release view latest-windows-vr`.
 - [ ] Step 3: Offline-launch evidence: confirm from built artifact + code (`--name`/`horizon-player.txt` in `crates/horizon-client/src/game.rs`, `offline_name.rs`) that no account gate exists on the client path; note runtime GUI launch needs a headset/Windows desktop session (CI PE/import checks + `--help` smoke if added).
 - [ ] Step 4: Report direct download URLs for both Setup exes.
+
+## Adoption addendum (2026-12-11): Android-style device preparation
+
+Goal: Windows install needs no pre-installed Minecraft and no Java on the
+user device — Mojang files download at install time, exporter outputs come
+from a CI-built derived pack (the Android first-run split).
+
+- [x] `horizon-prepare device` subcommand: Mojang downloads (SHA-1 vs lock,
+  resumable via curl as in vr-pack), `device::from_client_jar` unpack,
+  derived-zip unpack with path-escape refusal; unit tests.
+- [x] `tools/assemble_minecraft.py`: launcher-layout Mojang folder
+  (version JSON, client JAR, libraries, wanted assets, server JAR).
+- [x] CI `derived-pack` job: assemble + JDK 25 + `vr-pack` ->
+  `horizon-derived.zip` release asset (continue-on-error; installers fall
+  back to Java preparation without it).
+- [x] `prepare-install.ps1`: device mode first (derived pack from
+  `releases/latest`), Java `--prepare` fallback; still always exits 0.
+- [x] On-device verification (Snapdragon X Elite): assembled Mojang
+  layout, vr-pack derived zip (35 files, 4.2 MB), `device` run into a
+  fresh root (28,169 files), headless + windowed client launch on the
+  produced resources (Adreno X1-85 DX12, first frame presented).
