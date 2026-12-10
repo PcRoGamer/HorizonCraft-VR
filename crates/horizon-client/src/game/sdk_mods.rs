@@ -90,6 +90,7 @@ struct Columns {
 }
 
 /// Opens `lib` as an SDK mod: `Ok(false)` when it isn't one (a plain ABI mod).
+#[allow(unsafe_code)]
 pub(super) fn open(id: &str, name: &str, title: &str, lib: &std::path::Path) -> Result<bool, String> {
     if MODS.with(|m| m.borrow().iter().any(|m| m.id == id)) {
         return Ok(true);

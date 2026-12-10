@@ -236,6 +236,7 @@ impl Game<'_> {
         self.open_prebuilt_mods();
     }
     /// Opens the mods that are on and not open yet.
+    #[allow(unsafe_code)]
     fn open_prebuilt_mods(&mut self) {
         let home = Self::options_path().with_file_name(mod_list::DIR);
         for i in 0..self.prebuilt.mods.len() {
