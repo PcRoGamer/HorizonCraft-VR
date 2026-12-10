@@ -142,6 +142,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # gh release needs a git checkout to infer the repository.
+      - uses: actions/checkout@v4
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
