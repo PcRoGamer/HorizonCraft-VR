@@ -337,7 +337,7 @@ fn shader_packs_pass_the_game_s_own_check() {
         .package()
         .unwrap();
     std::fs::write(&experimental, bytes).unwrap();
-    let experimental = inspect(&Kind::Shader, &experimental).unwrap_err();
+    let experimental = inspect(&Kind::Shader, &experimental).unwrap();
     let facts = inspect(&Kind::Shader, &good);
     let refused = inspect(&Kind::Shader, &bad).unwrap_err();
     let not_a_pack = inspect(&Kind::Shader, &fixtures().join("cozy-1.0.0.hpack")).unwrap_err();
@@ -352,10 +352,7 @@ fn shader_packs_pass_the_game_s_own_check() {
         (Some("glow"), Some("1.0.0"), "0.1")
     );
     assert!(refused.contains("post.wgsl:1:"), "{refused}");
-    assert!(
-        experimental.contains("shader API 0.2, which is experimental"),
-        "{experimental}"
-    );
+    assert_eq!(experimental.api, "0.2");
     assert!(
         not_a_pack.contains(horizon_shader_api::MANIFEST),
         "{not_a_pack}"

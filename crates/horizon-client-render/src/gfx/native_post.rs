@@ -348,6 +348,8 @@ pub struct NativeFrame {
     /// The shader API line of the pack, and under 0.2 the decoding copy and the mirror it
     /// decoded (`linear_mirror`).
     pub api: Api,
+    /// The pack's `[frame] primaries`, for `frame.luminance`.
+    primaries: horizon_shader_api::manifest::Primaries,
     pub decoder: Option<Decoder>,
     mirror: Option<wgpu::TextureView>,
 }
@@ -434,6 +436,7 @@ impl NativeFrame {
         lights: super::block_light::LightTable,
         pbr: Option<&[wgpu::Texture; 2]>,
         api: Api,
+        primaries: horizon_shader_api::manifest::Primaries,
     ) -> Self {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Native shader pack frame"),
@@ -557,6 +560,7 @@ impl NativeFrame {
             shadow_camera: shadow.map(super::native_shadow::camera),
             reflects: false,
             api,
+            primaries,
             decoder: (api == Api::V0_2).then(|| Decoder::new(device)),
             mirror: None,
             last: None,
@@ -796,6 +800,11 @@ impl NativeFrame {
         self.wetness = (wetness(self.wetness.0, frame.pack.rain, since), Some(now));
         let mut inputs = frame_inputs(frame, size, seconds, index, self.shadow_camera.as_ref());
         inputs.wetness = self.wetness.0;
+        inputs.primaries = match self.primaries {
+            horizon_shader_api::manifest::Primaries::Bt709 => 0,
+            horizon_shader_api::manifest::Primaries::Bt2020 => 1,
+        };
+        inputs.luminance = self.primaries.luminance();
         if self.api == Api::V0_2 {
             inputs.sky_color = decoded(inputs.sky_color);
             inputs.fog_color = decoded(inputs.fog_color);
@@ -1052,7 +1061,7 @@ impl NativePost {
         let display = match &frame.decoder {
             Some(decoder) => {
                 let source = tonemap.map_or_else(
-                    || StageKind::Tonemap.prelude(Api::V0_2) + DEFAULT_TONEMAP,
+                    || StageKind::Tonemap.prelude(Api::V0_2, false, false) + DEFAULT_TONEMAP,
                     |s| s.source.clone(),
                 ) + &tonemap_entries();
                 let file = tonemap.map_or("<tonemap>", |s| s.file.as_str());
@@ -1478,13 +1487,21 @@ pub fn frame_inputs(
         let a = angle.to_radians();
         Vec3::new(-a.sin(), a.cos(), 0.0)
     };
-    let (fog_color, fog_start, fog_end) = match &frame.fog {
+    let (fog_color, fog_start, fog_end, fog_environment, fog_render) = match &frame.fog {
         Some(f) => (
             [f.color[0], f.color[1], f.color[2]],
             f.environmental_start.min(f.render_distance_start),
             f.environmental_end.min(f.render_distance_end),
+            [f.environmental_start, f.environmental_end],
+            [f.render_distance_start, f.render_distance_end],
         ),
-        None => (frame.sky.fog_color, frame.distance * 0.9, frame.distance),
+        None => (
+            frame.sky.fog_color,
+            frame.distance * 0.9,
+            frame.distance,
+            [frame.distance * 0.9, frame.distance],
+            [frame.distance * 0.9, frame.distance],
+        ),
     };
     let pack = &frame.pack;
     let level = |l: i32| l as f32 / 15.0;
@@ -1508,6 +1525,8 @@ pub fn frame_inputs(
         eye_light: [level(pack.eye_light[0]), level(pack.eye_light[1])],
         fog_start,
         fog_end,
+        fog_environment,
+        fog_render,
         render_distance: frame.distance,
         far: frame.depth_far,
         night_vision: frame.night_vision,
@@ -1564,7 +1583,11 @@ pub fn frame_inputs(
         paper_white: 80.0,
         peak: 80.0,
         black_level: 0.0,
-        padding: [0; 3],
+        primaries: 0,
+        has_ray_tracing: 0,
+        ray_distance: 0.0,
+        luminance: [0.0; 3],
+        moon_phase: (pack.day_time / 24000).rem_euclid(8) as u32,
     }
 }
 

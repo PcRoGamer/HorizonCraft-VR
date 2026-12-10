@@ -52,6 +52,27 @@ pub enum Blend {
     Linear,
 }
 
+/// `[frame] primaries` (0.2): the primaries of every colour a stage
+/// reads or returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Primaries {
+    /// BT.709 (sRGB).
+    #[default]
+    Bt709,
+    /// BT.2020, for colours outside sRGB. Needs `[frame] blend = "linear"`.
+    Bt2020,
+}
+
+impl Primaries {
+    /// `Frame.luminance`: the weights that give a colour's luminance in these primaries.
+    pub const fn luminance(self) -> [f32; 3] {
+        match self {
+            Primaries::Bt709 => [0.2126, 0.7152, 0.0722],
+            Primaries::Bt2020 => [0.2627, 0.6780, 0.0593],
+        }
+    }
+}
+
 /// `[frame] fog` (0.2): who fogs the scene.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameFog {
@@ -63,7 +84,7 @@ pub enum FrameFog {
     Pack,
 }
 /// Full-screen passes a pack may chain.
-pub const MAX_POST_PASSES: usize = 12;
+pub const MAX_POST_PASSES: usize = 40;
 /// Options a pack may declare.
 pub const MAX_OPTIONS: usize = 64;
 /// Settings pages a pack may declare, and the items one page may hold.
@@ -111,6 +132,8 @@ pub struct Manifest {
     pub blend: Blend,
     /// 0.2: `[frame] fog`.
     pub frame_fog: FrameFog,
+    /// 0.2: `[frame] primaries`.
+    pub primaries: Primaries,
     pub options: Vec<PackOption>,
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
@@ -386,6 +409,10 @@ pub struct Stage {
     /// false for a pack whose sky draws its own. The moon stays.
     #[serde(default)]
     pub sun: Option<bool>,
+    /// The sky stage only: whether Minecraft's moon still draws over the sky (true when absent);
+    /// false for a pack whose sky draws its own.
+    #[serde(default)]
+    pub moon: Option<bool>,
     /// The sky stage only: whether Minecraft's stars still draw over the sky (true when absent);
     /// false for a pack whose sky draws its own.
     #[serde(default)]
@@ -404,7 +431,7 @@ pub struct Stage {
 /// The scales a post pass may draw at.
 pub const POST_SCALES: [f32; 3] = [1.0, 0.5, 0.25];
 /// The most targets a pack's post passes may write.
-pub const MAX_POST_TARGETS: usize = 4;
+pub const MAX_POST_TARGETS: usize = 16;
 
 /// An option the player can change: a WGSL `override` constant of the
 /// same name, set when the pipelines are built.
@@ -532,6 +559,7 @@ struct RawOption {
 #[serde(deny_unknown_fields)]
 struct RawFrame {
     blend: Option<String>,
+    primaries: Option<String>,
     fog: Option<String>,
 }
 
@@ -645,6 +673,19 @@ impl Manifest {
             Some("linear") => Blend::Linear,
             Some(b) => return Err(err(format!("frame.blend {b:?}: gamma or linear"))),
         };
+        let primaries = match raw.frame.as_ref().and_then(|f| f.primaries.as_deref()) {
+            None | Some("bt709") => Primaries::Bt709,
+            Some("bt2020") if blend == Blend::Linear => Primaries::Bt2020,
+            Some("bt2020") => {
+                return Err(err(
+                    "frame.primaries \"bt2020\" needs blend = \"linear\": a change of primaries is \
+                     only right in linear light, and a gamma frame takes Horizon's own draws \
+                     without a decode"
+                        .into(),
+                ));
+            }
+            Some(p) => return Err(err(format!("frame.primaries {p:?}: bt709 or bt2020"))),
+        };
         let frame_fog = match raw.frame.as_ref().and_then(|f| f.fog.as_deref()) {
             None | Some("engine") => FrameFog::Engine,
             Some("pack") => FrameFog::Pack,
@@ -724,7 +765,9 @@ impl Manifest {
                 return Err(err(format!("{file:?} is not a plain path to a .wgsl file")));
             }
         }
-        let sky_only = |s: &Stage| s.clouds.is_some() || s.sun.is_some() || s.stars.is_some();
+        let sky_only = |s: &Stage| {
+            s.clouds.is_some() || s.sun.is_some() || s.moon.is_some() || s.stars.is_some()
+        };
         if raw
             .material
             .iter()
@@ -733,7 +776,7 @@ impl Manifest {
             .any(sky_only)
         {
             return Err(err(
-                "`clouds`, `sun` and `stars` are keys of [sky] only".into()
+                "`clouds`, `sun`, `moon` and `stars` are keys of [sky] only".into()
             ));
         }
         if raw.options.len() > MAX_OPTIONS {
@@ -1040,6 +1083,7 @@ impl Manifest {
             tonemap: raw.tonemap,
             blend,
             frame_fog,
+            primaries,
             options,
             pages,
             tags: raw.tags,
@@ -1490,5 +1534,21 @@ mod tests {
         assert_eq!(m.frame_fog, FrameFog::Engine);
         assert_eq!(m.blend, Blend::Linear);
         assert!(Manifest::parse(&pack("[frame]\nfog = \"bogus\"")).is_err());
+    }
+
+    #[test]
+    fn sky_moon_and_frame_primaries_parse() {
+        let text = "schema = 1\nid = \"test_pack\"\nname = \"Test\"\nversion = \"1\"\napi = \"0.2\"\n\
+                    [frame]\nblend = \"linear\"\nprimaries = \"bt2020\"\n\
+                    [sky]\nfile = \"sky.wgsl\"\nmoon = false\n";
+        let m = Manifest::parse(text).unwrap();
+        assert_eq!(m.primaries, Primaries::Bt2020);
+        assert_eq!(m.primaries.luminance(), [0.2627, 0.6780, 0.0593]);
+        assert_eq!(m.sky.unwrap().moon, Some(false));
+        // bt2020 without linear blend, and moon off the sky stage, refuse.
+        assert!(Manifest::parse(&pack("[frame]\nprimaries = \"bt2020\"")).is_err());
+        let on_material = pack("").replace("[material]", "[material]\nmoon = false");
+        assert!(Manifest::parse(&on_material).is_err());
+        assert_eq!(Primaries::Bt709.luminance(), [0.2126, 0.7152, 0.0722]);
     }
 }

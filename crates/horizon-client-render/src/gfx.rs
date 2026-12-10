@@ -10712,9 +10712,24 @@ impl Renderer {
                                 .native
                                 .as_ref()
                                 .is_some_and(|n| n.sky.is_some() && !n.vanilla_sun);
-                        let first = if own_sun { 6 } else { 0 };
+                        let own_moon = !frame.end_sky
+                            && self
+                                .native
+                                .as_ref()
+                                .is_some_and(|n| n.sky.is_some() && !n.vanilla_moon);
                         pass.set_vertex_buffer(0, self.celestial_buffer.slice(..));
-                        pass.draw_indexed(first..(celestial_vertices as u32 / 4) * 6, 0, 0..1);
+                        // The bodies start with the sun's quad, then the moon's.
+                        let end = (celestial_vertices as u32 / 4) * 6;
+                        if own_sun && own_moon && end >= 12 {
+                            pass.draw_indexed(12..end, 0, 0..1);
+                        } else if own_sun {
+                            pass.draw_indexed(6..end, 0, 0..1);
+                        } else if own_moon && end >= 12 {
+                            pass.draw_indexed(0..6, 0, 0..1);
+                            pass.draw_indexed(12..end, 0, 0..1);
+                        } else {
+                            pass.draw_indexed(0..end, 0, 0..1);
+                        }
                     }
                     pass.set_bind_group(0, &self.group, &[]);
                 }

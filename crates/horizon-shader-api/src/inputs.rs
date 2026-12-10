@@ -216,7 +216,29 @@ uniform! {
         peak: f32,
         /// The display's black in nits (HDR's Black Level); 0 in SDR.
         black_level: f32,
-    } pad padding: [u32; 3]
+        /// The primaries of this pack's colours (`[frame] primaries`): 0 BT.709, 1 BT.2020.
+        primaries: u32,
+        /// 1 while `trace` and `trace_any` read this frame's scene, else 0. Always 0 in
+        /// this renderer, which has no ray queries.
+        has_ray_tracing: u32,
+        /// How far from the camera along x and along z, in blocks, the scene is sure to
+        /// reach; 0 while `has_ray_tracing` is 0.
+        ray_distance: f32,
+        /// The weights that give a colour's luminance in those primaries, `dot(c, frame.luminance)`:
+        /// (0.2126, 0.7152, 0.0722) for BT.709, (0.2627, 0.6780, 0.0593) for BT.2020.
+        luminance: [f32; 3],
+        /// The moon's phase, 0..7 (0 full, 4 new): the game's day count modulo 8,
+        /// moving on by one each day.
+        moon_phase: u32,
+        /// Where the environment's fog starts and where it is full (x, y), in blocks along the
+        /// straight line from the camera: the dimension's and the biome's, thickened by
+        /// rain, or that of water, lava, powder snow, blindness, darkness or a boss.
+        fog_environment: [f32; 2],
+        /// Where the render distance's fog starts and where it is full (x, y), in blocks along
+        /// the larger of the horizontal distance and the height difference from the camera.
+        /// Vanilla's fog is the larger of the two (`vanilla_fog`, under `[frame] fog = "pack"`).
+        fog_render: [f32; 2],
+    }
 }
 
 impl Frame {
@@ -329,6 +351,26 @@ pub const VERTEX_INPUT: Struct = Struct {
     },
 };
 
+/// `shaded_tint`, the last field of `MaterialInput` and `VertexInput` in a
+/// pack whose files name it (`stages::names_shaded_tint`): the vertex
+/// holds it, so it costs nothing.
+pub const SHADED_TINT: Field = Field {
+    name: "shaded_tint",
+    ty: "vec4<f32>",
+    doc: "Only in a pack whose files name `shaded_tint`: the colour vanilla multiplies the texture by with the face's shade and ambient occlusion in it, `tint.rgb * shade * ao` as vanilla's vertex carries it; alpha 1. `albedo * vec4(shaded_tint.rgb * lightmap, 1.0)` is what the engine draws without a pack.",
+};
+
+/// `input` with `SHADED_TINT` last where `shaded`.
+pub fn shaded(input: &Struct, shaded: bool) -> String {
+    let mut out = input.wgsl();
+    if shaded {
+        out.truncate(out.len() - 2);
+        out += &format!("    {}: {},\n", SHADED_TINT.name, SHADED_TINT.ty);
+        out += "}\n";
+    }
+    out
+}
+
 /// The weather stage's input: one point of a rain or snow streak.
 pub const WEATHER_INPUT: Struct = Struct {
     name: "WeatherInput",
@@ -360,12 +402,12 @@ mod tests {
     #[test]
     fn frame_fields_carry_their_docs() {
         let wgsl = Frame::WGSL;
-        assert_eq!(wgsl.fields.len(), 54);
+        assert_eq!(wgsl.fields.len(), 61);
         assert!(wgsl.fields.iter().all(|f| !f.doc.trim().is_empty()));
-        // 0.1's 49 fields, then 0.2's five and the padding to a multiple of 16.
+        // 0.1's 49 fields, then 0.2's fields and the padding to a multiple of 16.
         assert_eq!(
             std::mem::size_of::<Frame>(),
-            6 * 64 + 15 * 16 + 8 * 16 + 2 * 16
+            6 * 64 + 15 * 16 + 8 * 16 + 4 * 16
         );
         assert_eq!(Frame::OFFSETS[Frame::FIELDS_0_1], 6 * 64 + 15 * 16 + 8 * 16);
         assert_eq!(

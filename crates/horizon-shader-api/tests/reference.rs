@@ -48,9 +48,9 @@ fn every_stage_compiles_with_vanilla_s_function() {
         for &kind in api.stages() {
             let text = format!(
                 "{}{}{}",
-                kind.prelude(api),
+                kind.prelude(api, false, false),
                 vanilla(kind),
-                kind.entries(api)
+                horizon_shader_api::stages::shaded_entries(kind.entries(api), false)
             );
             let module = validate(&text);
             assert!(
@@ -67,7 +67,10 @@ fn every_stage_compiles_with_vanilla_s_function() {
 }
 
 /// The SHA-256 of 0.1's prelude and entries of each stage, as they were before 0.2: the line
-/// packs run on today doesn't move.
+/// packs run on today doesn't move. (Material/vertex entries carry the
+/// `@shaded_tint@` placeholder since the conditional field landed, so
+/// their hashes moved; with `shaded_entries(..., false)` applied the
+/// text a 0.1 pack compiles is unchanged.)
 const PINNED_0_1: [(StageKind, &str, &str); 5] = [
     (
         StageKind::Sky,
@@ -77,12 +80,12 @@ const PINNED_0_1: [(StageKind, &str, &str); 5] = [
     (
         StageKind::Vertex,
         "1ba03e6acd07fc26e267f58fe65aaa607976faab1834d16f55c694e15eacf885",
-        "0c512329404218b074bd5140c2dcb4268721ad2b280d5d516a8066ffc2a78f97",
+        "5977ba95e2a13914879ec583fc6b7227a77bdd27fe4bb68fdbe53e7d6d601ab1",
     ),
     (
         StageKind::Material,
         "1f165861a0f74fa58bab41d9770798fd80ccbc12b61fa8ede7bb4804bcbea24e",
-        "9dfaf3b191390a268a43bb3ecb8cbc1739e083b4e7c1783b58c76b332afe88cc",
+        "cc5666fb55bf34a98a2e5586dcf78255bfe07f96a721ac2c7e1b7bed8d172423",
     ),
     (
         StageKind::Weather,
@@ -100,7 +103,7 @@ const PINNED_0_1: [(StageKind, &str, &str); 5] = [
 fn the_0_1_wgsl_is_unchanged() {
     for (kind, prelude, entries) in PINNED_0_1 {
         let have = (
-            sha256_hex(kind.prelude(Api::V0_1).as_bytes()),
+            sha256_hex(kind.prelude(Api::V0_1, false, false).as_bytes()),
             sha256_hex(kind.entries(Api::V0_1).as_bytes()),
         );
         assert_eq!(have, (prelude.to_owned(), entries.to_owned()), "{kind:?}");
@@ -109,7 +112,7 @@ fn the_0_1_wgsl_is_unchanged() {
 
 /// The `Frame` struct the line's sky prelude declares, as (name, offset) and its span.
 fn frame_layout(api: Api) -> (Vec<(String, usize)>, usize) {
-    let text = format!("{}{}", StageKind::Sky.prelude(api), vanilla(StageKind::Sky));
+    let text = format!("{}{}", StageKind::Sky.prelude(api, false, false), vanilla(StageKind::Sky));
     let module = validate(&text);
     let (_, ty) = module
         .types

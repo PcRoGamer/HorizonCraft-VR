@@ -517,6 +517,14 @@ fn shader_source(
         ),
         super::native_post::line_helpers(api)
     )
+    .replace(
+        "@shaded_tint@",
+        if head.contains("shaded_tint") {
+            ", horizon_shaded"
+        } else {
+            ""
+        },
+    )
 }
 
 impl NativeShadow {

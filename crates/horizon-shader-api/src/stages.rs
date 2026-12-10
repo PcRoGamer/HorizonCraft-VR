@@ -465,6 +465,23 @@ fn horizon_block_pbr_size() -> vec2<f32> {
 }
 pub const PBR_STUB: &str = pbr_stub!();
 
+/// Vanilla's fog, in every stage's prelude of a pack with `[frame] fog = "pack"`: the factor
+/// terrain.wgsl's `apply_fog` mixes the fog colour by, from the frame's two pairs of distances.
+const FOG_HELPERS: &str = "\
+// How much of `frame.fog_color` vanilla mixes over a surface at the camera-relative `position`,
+// 0..1: the larger of the environment's fog along the straight line and the render distance's
+// along the larger of the horizontal distance and the height difference, each 0 before its
+// start, 1 from its end and linear between.
+fn vanilla_fog(position: vec3<f32>) -> f32 {
+    let d = vec2<f32>(length(position), max(length(position.xz), abs(position.y)));
+    let start = vec2<f32>(frame.fog_environment.x, frame.fog_render.x);
+    let end = vec2<f32>(frame.fog_environment.y, frame.fog_render.y);
+    let ramp = select((d - start) / (end - start), vec2<f32>(1.0), d >= end);
+    let f = select(ramp, vec2<f32>(0.0), d <= start);
+    return max(f.x, f.y);
+}
+";
+
 /// Entry points with the material stage's inputs: the renderer calls
 /// `material` from its own terrain shader in the same way. The arguments are the line's
 /// `MaterialInput` and return statements.
@@ -502,8 +519,9 @@ struct HorizonMaterialIn {
 }
 
 const MATERIAL_ENTRIES: &str = material_entries!(
-    "    let input = MaterialInput(in.albedo, in.tint, in.light, in.lightmap, in.world, in.uv, in.translucent != 0u, in.tags, in.material,
-        in.position.xy / frame.resolution, in.face, fluid, in.emission, normal, tangent, vec3<f32>(0.0), 0.0);
+    "    let horizon_shaded = in.tint;
+    let input = MaterialInput(in.albedo, in.tint, in.light, in.lightmap, in.world, in.uv, in.translucent != 0u, in.tags, in.material,
+        in.position.xy / frame.resolution, in.face, fluid, in.emission, normal, tangent, vec3<f32>(0.0), 0.0@shaded_tint@);
 ",
     "    return material(input).color;\n"
 );
@@ -511,9 +529,10 @@ const MATERIAL_ENTRIES: &str = material_entries!(
 /// 0.2's: the colours decoded on the way in, and the result encoded for the frame
 /// (`[frame] blend = "gamma"`; under `"linear"` the renderer stores it as it is).
 const MATERIAL_ENTRIES_0_2: &str = material_entries!(
-    "    let input = MaterialInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint), in.light,
+    "    let horizon_shaded = horizon_decode_rgba(in.tint);
+    let input = MaterialInput(horizon_decode_rgba(in.albedo), horizon_decode_rgba(in.tint), in.light,
         horizon_decode(in.lightmap), in.world, in.uv, in.translucent != 0u, in.tags, in.material,
-        in.position.xy / frame.resolution, in.face, fluid, in.emission, normal, tangent, vec3<f32>(0.0), 0.0);
+        in.position.xy / frame.resolution, in.face, fluid, in.emission, normal, tangent, vec3<f32>(0.0), 0.0@shaded_tint@);
 ",
     "    return horizon_encode_rgba(material(input).color);\n"
 );
@@ -549,7 +568,8 @@ const VERTEX_ENTRIES: &str = "\
     @location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) light: vec2<f32>,
     @location(3) tint: vec4<f32>, @location(4) material: u32, @location(5) flags: u32,
 ) -> @builtin(position) vec4<f32> {
-    let input = VertexInput(position, uv, material, light, tint, flags & 7u, flags >> 31u);
+    let horizon_shaded = tint;
+    let input = VertexInput(position, uv, material, light, tint, flags & 7u, flags >> 31u@shaded_tint@);
     return frame.projection * frame.view * vec4<f32>(vertex(input), 1.0);
 }
 ";
@@ -560,7 +580,8 @@ const VERTEX_ENTRIES_0_2: &str = "\
     @location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) light: vec2<f32>,
     @location(3) tint: vec4<f32>, @location(4) material: u32, @location(5) flags: u32,
 ) -> @builtin(position) vec4<f32> {
-    let input = VertexInput(position, uv, material, light, horizon_decode_rgba(tint), flags & 7u, flags >> 31u);
+    let horizon_shaded = horizon_decode_rgba(tint);
+    let input = VertexInput(position, uv, material, light, horizon_decode_rgba(tint), flags & 7u, flags >> 31u@shaded_tint@);
     return frame.projection * frame.view * vec4<f32>(vertex(input), 1.0);
 }
 ";
@@ -726,7 +747,9 @@ impl StageKind {
     }
 
     /// Everything the pack's files may use under the line `api`, declared before them.
-    pub fn prelude(self, api: Api) -> String {
+    /// `shaded` declares `shaded_tint` on the terrain inputs (see `names_shaded_tint`);
+    /// `fog` adds `vanilla_fog` for a pack with `[frame] fog = "pack"`.
+    pub fn prelude(self, api: Api, shaded: bool, fog: bool) -> String {
         let mut out = match api {
             Api::V0_1 => {
                 String::from("// Horizon shader API prelude (docs/api/shaders-reference.md)\n")
@@ -736,11 +759,19 @@ impl StageKind {
             ),
         };
         out += &Frame::line(api).wgsl();
-        out += &self.input().wgsl();
+        out += &if shaded && matches!(self, StageKind::Material | StageKind::Vertex) {
+            crate::inputs::shaded(self.input(), true)
+        } else {
+            self.input().wgsl()
+        };
         if self == StageKind::Material {
             out += &SURFACE.wgsl();
             // The vertex stage's file joins the material's module (`compose`).
-            out += &VERTEX_INPUT.wgsl();
+            out += &if shaded {
+                crate::inputs::shaded(&VERTEX_INPUT, true)
+            } else {
+                VERTEX_INPUT.wgsl()
+            };
             out += &DISPLACEMENT_INPUT.wgsl();
         }
         for r in self.resources() {
@@ -764,6 +795,9 @@ impl StageKind {
             }
             StageKind::Vertex => out += SHADOW_HELPERS,
             StageKind::Sky | StageKind::Weather | StageKind::Tonemap => {}
+        }
+        if fog {
+            out += FOG_HELPERS;
         }
         out
     }
@@ -850,10 +884,33 @@ pub fn post_target_declarations(manifest: &crate::manifest::Manifest) -> String 
         .collect()
 }
 
+/// Whether the files of `pack` name `shaded_tint` anywhere (a comment
+/// counts too: a false positive only declares the field).
+pub fn names_shaded_tint(pack: &Pack) -> bool {
+    pack.manifest
+        .files()
+        .into_iter()
+        .any(|file| pack.source(file).unwrap_or_default().contains("shaded_tint"))
+}
+
+/// Where an entry point's constructor of a terrain input takes
+/// `shaded_tint` in a pack that names it.
+pub const SHADED_TINT_ARGUMENT: &str = "@shaded_tint@";
+
+/// `entries` with `SHADED_TINT_ARGUMENT` filled in for a pack that names
+/// `shaded_tint` or not.
+pub fn shaded_entries(entries: &str, shaded: bool) -> String {
+    entries.replace(
+        SHADED_TINT_ARGUMENT,
+        if shaded { ", horizon_shaded" } else { "" },
+    )
+}
+
 /// The WGSL of the stage `kind` whose own file is `file`: the prelude, the
 /// pack's shared files in order, the file, then the entry points, all of the pack's line.
 pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
     let api = pack.manifest.api;
+    let shaded = names_shaded_tint(pack);
     let mut composed = Composed {
         text: String::new(),
         parts: Vec::new(),
@@ -868,7 +925,9 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
             .parts
             .push((name.to_owned(), start..composed.text.len()));
     };
-    let mut prelude = kind.prelude(api) + &texture_declarations(&pack.manifest.textures);
+    let fog = pack.manifest.frame_fog == crate::manifest::FrameFog::Pack;
+    let mut prelude =
+        kind.prelude(api, shaded, fog) + &texture_declarations(&pack.manifest.textures);
     if kind == StageKind::Post {
         prelude += &post_target_declarations(&pack.manifest);
     }
@@ -903,13 +962,11 @@ pub fn compose(pack: &Pack, kind: StageKind, file: &str) -> Composed {
             }
         }
     }
+    let entries = shaded_entries(kind.entries(api), shaded);
     if kind == StageKind::Material && m.displacement.is_some() {
-        push(
-            "<entries>",
-            &(kind.entries(api).to_owned() + DISPLACEMENT_ENTRIES),
-        );
+        push("<entries>", &(entries + DISPLACEMENT_ENTRIES));
     } else {
-        push("<entries>", kind.entries(api));
+        push("<entries>", &entries);
     }
     composed
 }

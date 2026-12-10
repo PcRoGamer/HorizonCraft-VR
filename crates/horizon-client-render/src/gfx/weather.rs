@@ -324,7 +324,7 @@ mod tests {
     fn a_native_weather_stage_validates() {
         use horizon_shader_api::{Api, stages::StageKind};
         for api in [Api::V0_1, Api::V0_2] {
-            let source = StageKind::Weather.prelude(api)
+            let source = StageKind::Weather.prelude(api, false, false)
                 + "fn weather(input: WeatherInput) -> vec4<f32> {\n    \
                    return input.color * vec4(input.light, input.position.x, f32(input.snow));\n}\n";
             let text = native_source(&source, api);
