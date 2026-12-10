@@ -342,9 +342,14 @@ pub struct SkyPass<'a> {
 pub struct TerrainLayers<'a> {
     /// The solid layer (with the cutout test) and the translucent one, for the instanced draws.
     pub solid: &'a wgpu::RenderPipeline,
+    /// `solid` for the split's opaque phase: the entry without the cutout discard, so a
+    /// tiled GPU keeps its hidden-surface removal on opaque terrain.
+    pub solid_opaque: &'a wgpu::RenderPipeline,
     pub translucent: &'a wgpu::RenderPipeline,
     /// The solid and translucent layers for the flat draws, where those run.
     pub flat: Option<&'a (wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// `flat`'s solid pipeline for the split's opaque phase, as `solid_opaque`.
+    pub flat_opaque: Option<&'a wgpu::RenderPipeline>,
     /// The layer of its grid of the solid terrain near the camera, where it draws one
     /// (`ExternalPipeline::draw_displaced`).
     pub displaced: Option<&'a wgpu::RenderPipeline>,

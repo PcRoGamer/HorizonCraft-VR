@@ -251,6 +251,19 @@ var<private> horizon_material_coverage: u32;
 fn horizon_material_solid(in: HorizonMaterialOut) -> HorizonMaterialSolid {
     return horizon_material_solid_sampled(in, false);
 }
+// The opaque phase's entry (`opaque_quad`): no alpha cutout and no discard anywhere in
+// it, so a tiled GPU keeps hiding the pixels behind opaque terrain (terrain.wgsl's
+// `fs_opaque`). Opaque quads pass the cutout test by construction (bit 15 of the layer).
+@fragment fn horizon_material_fs_opaque(in: HorizonMaterialOut) -> HorizonMaterialSolid {
+    let color = horizon_material_faded(in, horizon_material_color(in, false));
+    if horizon_surface.w == 0.0 {
+        set_surface(horizon_material_face_normal, 0.0, 0.0);
+    }
+    var out: HorizonMaterialSolid;
+    out.color = horizon_material_fogged(vec4(color.rgb, 1.0), in.spherical, in.cylindrical);
+    out.surface = bitcast<vec4<u32>>(vec4(horizon_surface.xyz, in.clip.z));
+    return out;
+}
 // Multisampled, the cutout leaves the samples it covers (`horizon_material_coverage`) instead
 // of discarding.
 fn horizon_material_solid_sampled(in: HorizonMaterialOut, multisampled: bool) -> HorizonMaterialSolid {
@@ -394,8 +407,13 @@ pub struct TerrainShape<'a> {
 /// renderer's instanced draws and, where they run, its flat ones.
 pub struct MaterialPipelines {
     pub solid: wgpu::RenderPipeline,
+    /// `solid` for the split's opaque phase: the entry without the cutout discard
+    /// (`horizon_material_fs_opaque`), so a tiled GPU keeps its hidden-surface removal.
+    pub solid_opaque: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
     pub flat: Option<(wgpu::RenderPipeline, wgpu::RenderPipeline)>,
+    /// `flat`'s solid pipeline for the split's opaque phase, as `solid_opaque`.
+    pub flat_opaque: Option<wgpu::RenderPipeline>,
     /// `solid` and the flat solid pipeline at four samples, for 4x MSAA; none with
     /// `[displacement]`, which keeps its single-sample path.
     pub msaa: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
@@ -972,6 +990,7 @@ impl NativeMaterial {
                 )
             };
         let solid = solid_with("horizon_material_fs_solid", 1, shaded);
+        let solid_opaque = solid_with("horizon_material_fs_opaque", 1, shaded);
         let translucent = pipeline(
             &instanced,
             "horizon_material_vs",
@@ -996,6 +1015,9 @@ impl NativeMaterial {
                 ),
             )
         });
+        let flat_opaque = paged
+            .as_ref()
+            .map(|layout| flat_with(layout, "horizon_material_fs_opaque", 1, shaded));
         // A driver that refuses them costs the pack 4x MSAA, not its load.
         let msaa_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let msaa_internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
@@ -1042,8 +1064,10 @@ impl NativeMaterial {
         });
         Ok(MaterialPipelines {
             solid,
+            solid_opaque,
             translucent,
             flat,
+            flat_opaque,
             msaa,
             displaced,
             depth,
@@ -1106,8 +1130,10 @@ impl super::native_pack::NativePack {
         let (pipelines, frame) = self.terrain()?;
         Some(TerrainLayers {
             solid: &pipelines.solid,
+            solid_opaque: &pipelines.solid_opaque,
             translucent: &pipelines.translucent,
             flat: pipelines.flat.as_ref(),
+            flat_opaque: pipelines.flat_opaque.as_ref(),
             displaced: (pipelines.displaced.as_ref()).filter(|_| self.displacement.is_some()),
             msaa: pipelines.msaa.as_ref(),
             depth: pipelines

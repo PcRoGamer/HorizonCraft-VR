@@ -400,7 +400,11 @@ fn translucent_pulled(info: &wgpu::AdapterInfo, multi_draw: bool, flat_page_grou
 /// Macs use it too, with no tiled-memory discard penalty. Metal reports no PCI
 /// vendor, so the name is what tells Apple's GPUs apart.
 fn tiled_solid_gpu(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple")
+    // Apple's tiled GPUs, and Adreno (also tiled; measured: a discard in the solid
+    // shader costs the pack material its hidden-surface removal there too).
+    (info.backend == wgpu::Backend::Metal && info.name.starts_with("Apple"))
+        || info.vendor == 0x5143
+        || info.name.contains("Adreno")
 }
 
 /// The vertices flat draws bind for a call's page key: a page of the section arena, or of
@@ -12666,6 +12670,12 @@ impl Renderer {
                     let [opaque, cutout, phase2_split] = flat.pass_calls;
                     let phase2_split = phase2_split - flat.phase1_calls;
                     let phase2_calls = flat.solid_calls - flat.phase1_calls;
+                    // The pack flat solid's discard-free opaque entry, for the split's
+                    // opaque phase (as `solid_opaque` on the section path).
+                    let flat_opaque_pipeline =
+                        (split_solid && depth_flat.is_none() && pack_flat_msaa.is_none())
+                            .then(|| material.and_then(|m| m.flat_opaque.clone()))
+                            .flatten();
                     type Calls = std::ops::Range<usize>;
                     let passes: &[(&wgpu::RenderPipeline, Calls, Calls)] = match pack_flat {
                         Some(p) => match depth_flat {
@@ -12677,11 +12687,21 @@ impl Renderer {
                                     0..phase2_calls,
                                 ),
                             ],
-                            None => &[(
-                                pack_flat_msaa.unwrap_or(&p.0),
-                                0..flat.phase1_calls,
-                                0..phase2_calls,
-                            )],
+                            None => match &flat_opaque_pipeline {
+                                Some(fo) => &[
+                                    (fo, 0..opaque, 0..phase2_split),
+                                    (
+                                        pack_flat_msaa.unwrap_or(&p.0),
+                                        cutout..flat.phase1_calls,
+                                        phase2_split..phase2_calls,
+                                    ),
+                                ],
+                                None => &[(
+                                    pack_flat_msaa.unwrap_or(&p.0),
+                                    0..flat.phase1_calls,
+                                    0..phase2_calls,
+                                )],
+                            },
                         },
                         None if split_solid => &[
                             (flat.solid_opaque.get(hdr), 0..opaque, 0..phase2_split),
@@ -12762,6 +12782,20 @@ impl Renderer {
                             ),
                             (
                                 self.solid_cutout.get(hdr),
+                                cutout..phase1_draws,
+                                phase2_cutout..solid_draws,
+                            ),
+                        ],
+                        // A pack's split: its discard-free opaque entry for the opaque
+                        // phase (HSR on tiled GPUs), its solid pipeline for the cutout.
+                        Some(m) if split_solid && depth_solid.is_none() => &[
+                            (
+                                m.solid_opaque,
+                                0..opaque,
+                                phase1_draws..phase2_cutout,
+                            ),
+                            (
+                                solid_pipeline,
                                 cutout..phase1_draws,
                                 phase2_cutout..solid_draws,
                             ),
