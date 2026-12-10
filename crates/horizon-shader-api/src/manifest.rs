@@ -1848,11 +1848,11 @@ mod tests {
     fn frame_fog_pack_parses_and_defaults_to_engine() {
         // Live registry packs (lumina, vanilla_horizon, ...) declare this.
         let m = Manifest::parse(&pack("[frame]\nfog = \"pack\"")).unwrap();
-        assert_eq!(m.frame_fog, FrameFog::Pack);
+        assert_eq!(m.fog, Fog::Pack);
         let m = Manifest::parse(&pack("")).unwrap();
-        assert_eq!(m.frame_fog, FrameFog::Engine);
+        assert_eq!(m.fog, Fog::Engine);
         let m = Manifest::parse(&pack("[frame]\nfog = \"engine\"\nblend = \"linear\"")).unwrap();
-        assert_eq!(m.frame_fog, FrameFog::Engine);
+        assert_eq!(m.fog, Fog::Engine);
         assert_eq!(m.blend, Blend::Linear);
         assert!(Manifest::parse(&pack("[frame]\nfog = \"bogus\"")).is_err());
     }
