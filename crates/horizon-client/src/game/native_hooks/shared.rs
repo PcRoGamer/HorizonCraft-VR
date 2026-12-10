@@ -3455,6 +3455,9 @@ impl Game<'_> {
             row.native = Some(NativePage { mappings, settings });
             self.settings.mods.installed.push(row);
         }
+        let mut installed = std::mem::take(&mut self.settings.mods.installed);
+        self.sdk_mods(&mut installed);
+        self.settings.mods.installed = installed;
     }
     /// The settings mod `mod_id` registered, with their kept values, as its page shows them.
     fn native_page_settings(&self, mod_id: &str) -> Vec<NativeSetting> {

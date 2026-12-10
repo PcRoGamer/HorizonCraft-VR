@@ -854,11 +854,13 @@ fn solid_uncut(in: TerrainOut) -> SolidUncut {
 // edges drawn inside grass, leaves and flowers are smoothed as the blocks' own edges (one
 // test at the pixel's middle gives each pixel all or none of them, and the edges crawl as
 // the head moves). The colour is worked out once, from a kept sample's texel.
+var<private> hdr_normal: vec3<f32>;
 struct CoverageOut {
     @location(0) color: vec4<f32>,
     @builtin(sample_mask) mask: u32,
 };
-@fragment fn fs_solid_coverage(in: TerrainOut) -> CoverageOut {
+@fragment fn fs_solid_coverage(wire: TerrainWire) -> CoverageOut {
+    let in = from_wire(wire);
     let dx = dpdx(in.local);
     let dy = dpdy(in.local);
     if HDR_LIGHTING && globals.hdr_light.z != 0.0 {

@@ -20,5 +20,8 @@ impl Game<'_> {
         modifiers: u32,
     ) {
         self.fire_input_key(key, layout_key, raw_code, action, modifiers);
+        let pressed = !matches!(action, mod_api::KeyAction::Release);
+        self.prebuilt_key(key, pressed);
+        self.sdk_key(key, pressed);
     }
 }
