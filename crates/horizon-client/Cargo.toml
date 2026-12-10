@@ -119,6 +119,11 @@ libc = "0.2"
 # VR on Quest: the Touch controllers as a gamepad, the head as the look (crates/horizon-xr).
 horizon-xr = { path = "../horizon-xr" }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# VR on Windows: Virtual Desktop (VDXR) / OpenXR controllers and headset
+# (crates/horizon-xr). The Android-only deps above stay Android-only.
+horizon-xr = { path = "../horizon-xr" }
+
 [features]
 default = ["audio", "controllers"]
 # Sound output. Without it (and `controllers`) the program links neither libasound nor libudev on
