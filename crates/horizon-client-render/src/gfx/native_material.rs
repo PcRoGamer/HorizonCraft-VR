@@ -1300,7 +1300,14 @@ impl NativeMaterial {
                 && !fragment.starts_with("horizon_material_fs_depth")
                 && fragment != "horizon_material_fs_displaced"
             {
-                format!("{}#vrs2x2", stage.label)
+                // `HORIZON_PACK_VRS=4` asks for 4x4 (one shading per 4x4 pixels).
+                let rate =
+                    if std::env::var("HORIZON_PACK_VRS").as_deref() == Ok("4") {
+                        "4x4"
+                    } else {
+                        "2x2"
+                    };
+                format!("{}#vrs{rate}", stage.label)
             } else {
                 stage.label.clone()
             };
@@ -1631,10 +1638,10 @@ impl NativeMaterial {
                         ..Default::default()
                     };
                     let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                        label: Some(if std::env::var_os("HORIZON_PACK_VRS").is_some() {
-                            "Pack visibility resolve#vrs2x2"
-                        } else {
-                            "Pack visibility resolve"
+                        label: Some(match std::env::var("HORIZON_PACK_VRS").as_deref() {
+                            Ok("4") => "Pack visibility resolve#vrs4x4",
+                            Ok(_) => "Pack visibility resolve#vrs2x2",
+                            Err(_) => "Pack visibility resolve",
                         }),
                         layout: Some(&resolve_layout),
                         vertex: wgpu::VertexState {
