@@ -407,6 +407,14 @@ fn tiled_solid_gpu(info: &wgpu::AdapterInfo) -> bool {
         || info.name.contains("Adreno")
 }
 
+/// Whether `HORIZON_PACK_VRS` is set at all: pack pipelines then label `#vrs2x2`, and the
+/// pack visibility buffer stands down (its resolve would shade whole 2x2 blocks from one
+/// pixel's quad, speckling foliage edges; the plain draws take the rate cleanly).
+fn pack_vrs_env() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HORIZON_PACK_VRS").is_some())
+}
+
 /// The vertices flat draws bind for a call's page key: a page of the section arena, or of
 /// the translucent arena up to its last range in use (`flat::TRANSLUCENT_KEYS`).
 fn flat_vertices<'a>(
@@ -701,12 +709,12 @@ mod mod_celestial;
 pub mod mod_pipelines;
 pub mod native_entity;
 mod native_executor;
-mod xr_panel;
-mod stereo;
-mod space_warp;
 mod native_material;
 mod native_pack;
 mod native_pack_async;
+mod space_warp;
+mod stereo;
+mod xr_panel;
 pub use native_pack_async::{NativePackData, NativePackOutcome};
 mod native_post;
 use crate::render_slots as native_render;
@@ -4958,7 +4966,9 @@ impl Renderer {
         // Apple's tiled GPUs draw solid terrain in two passes (`split_solid`):
         // meshes put all their opaque quads first, so each pass draws its part
         // in a run or two. Other Metal devices (Intel, AMD) draw one pass.
-        crate::mesher::group_parts(tiled_solid_gpu(&adapter.get_info()) || cfg!(target_os = "android"));
+        crate::mesher::group_parts(
+            tiled_solid_gpu(&adapter.get_info()) || cfg!(target_os = "android"),
+        );
         // Readable as storage where flat draws run: a shader pack's terrain program reads them.
         let arena = arena::Arena::new(
             &device,
@@ -5060,7 +5070,15 @@ impl Renderer {
         packed::pack_quads(packed_quads);
         let visbuf = flat
             .as_ref()
-            .filter(|_| visbuffer::wanted(&device))
+            .filter(|_| {
+                let info = adapter.get_info();
+                visbuffer::wanted(&device)
+                    || visbuffer::wanted_pack(
+                        &device,
+                        info.backend == wgpu::Backend::Vulkan
+                            && (info.vendor == 0x5143 || info.name.contains("Adreno")),
+                    )
+            })
             .map(|f| {
                 log::info!(
                     "Horizon: solid terrain through a visibility buffer (HORIZON_VISBUFFER)"
@@ -5171,6 +5189,10 @@ impl Renderer {
         // rasterization (`Early`) where supported (A/B checks).
         let cull_env = std::env::var("HORIZON_GPU_CULL");
         let adapter_info = adapter.get_info();
+        crate::graphics::set_adreno_vulkan(
+            adapter_info.backend == wgpu::Backend::Vulkan
+                && (adapter_info.vendor == 0x5143 || adapter_info.name.contains("Adreno")),
+        );
         let cull = cull::Cull::supported(&adapter, &device)
             .filter(|_| occlusion_culling_requested(&adapter_info, cull_env.as_deref().ok()))
             // Off on Android unless asked for (HORIZON_GPU_CULL=1): on mobile
@@ -8048,6 +8070,10 @@ impl Renderer {
                 .as_ref()
                 .and_then(|arrays| arrays.first().cloned()),
             looks_layout: self.looks_layout.clone(),
+            vis_page_layout: self.visbuf.as_ref().map(|v| v.pack_page_layout().clone()),
+            vis_blocks_per_page: self.flat.as_ref().map_or(0, |f| f.blocks_per_page()),
+            adreno_vulkan: self.info.backend == wgpu::Backend::Vulkan
+                && (self.info.vendor == 0x5143 || self.info.name.contains("Adreno")),
         };
         let snapshot = self.native_build_snapshot();
         self.native_pack_loader
@@ -8228,6 +8254,14 @@ impl Renderer {
             weather_groups: [&self.weather.entity_layout, &self.weather.time_layout],
             pbr: self.pbr_maps.as_ref().and_then(|arrays| arrays.first()),
             looks: self.looks_layout.as_ref().filter(|_| terrain_looks),
+            vis: self.visbuf.as_ref().and_then(|v| {
+                self.flat.as_ref().map(|f| native_material::VisShape {
+                    page_layout: v.pack_page_layout(),
+                    blocks_per_page: f.blocks_per_page(),
+                })
+            }),
+            adreno_vulkan: self.info.backend == wgpu::Backend::Vulkan
+                && (self.info.vendor == 0x5143 || self.info.name.contains("Adreno")),
         };
         let metadata = native_pack::Metadata::of(&report);
         let (pack, labels) = native_pack::NativePack::new(
@@ -8767,7 +8801,10 @@ impl Renderer {
         let frame = match horizon_xr::hand_catch_up() {
             Some((spans, moves)) if !frame.hand.is_empty() => {
                 caught_up = xr_hands_caught_up(frame.hand, &spans, moves);
-                moved_frame = Frame { hand: &caught_up, ..frame.clone() };
+                moved_frame = Frame {
+                    hand: &caught_up,
+                    ..frame.clone()
+                };
                 &moved_frame
             }
             _ => frame,
@@ -8804,9 +8841,12 @@ impl Renderer {
         }
         let warp_play = panel == horizon_xr::Panel::Head && !frame.title;
         let teleport = match self.space_warp.as_mut() {
-            Some(warp) if warp_play => {
-                warp.track(frame.entities, frame.entity_motion, frame.hand, frame.camera)
-            }
+            Some(warp) if warp_play => warp.track(
+                frame.entities,
+                frame.entity_motion,
+                frame.hand,
+                frame.camera,
+            ),
             Some(warp) => {
                 warp.reset();
                 false
@@ -8838,7 +8878,16 @@ impl Renderer {
                 && let Some((motion, warp_depth)) = horizon_xr::space_warp_acquire(i)
             {
                 let view_proj = xr_eye_view(eye, far).view_proj(Mat4::IDENTITY);
-                warp.fill(&self.device, &self.queue, i, &depth, view_proj, rig, &motion, &warp_depth);
+                warp.fill(
+                    &self.device,
+                    &self.queue,
+                    i,
+                    &depth,
+                    view_proj,
+                    rig,
+                    &motion,
+                    &warp_depth,
+                );
                 // Reversed Z: depth 0 at the far plane, 1 at the near one.
                 horizon_xr::space_warp_release(i, true, (far, NEAR_PLANE), teleport);
             }
@@ -8902,7 +8951,11 @@ impl Renderer {
     }
     /// `xr_reach` while a VR frame is drawn, else 1 (the desktop, the flat screens).
     fn xr_reach_now(&self) -> f32 {
-        if self.xr_view.is_some() || self.xr_eyes.is_some() { self.xr_reach } else { 1.0 }
+        if self.xr_view.is_some() || self.xr_eyes.is_some() {
+            self.xr_reach
+        } else {
+            1.0
+        }
     }
     /// VR: draws the terrain nearer while a frame's GPU time (`frame_ms`, both eyes) runs over
     /// the headset's frame (half the rate with SpaceWarp), and back out once it has room.
@@ -8921,7 +8974,11 @@ impl Renderer {
             self.xr_reach_wait -= 1;
             return;
         }
-        let rate = if horizon_xr::space_warp_size().is_some() { 36.0 } else { 72.0 };
+        let rate = if horizon_xr::space_warp_size().is_some() {
+            36.0
+        } else {
+            72.0
+        };
         // Room left for the CPU's part and the compositor.
         let target = 1000.0 / rate * 0.85;
         let before = self.xr_reach;
@@ -8932,8 +8989,12 @@ impl Renderer {
             self.xr_reach = (self.xr_reach + 0.02).min(1.0);
             self.xr_reach_wait = 4;
         }
-        if (self.xr_reach - before).abs() > 0.001 && (self.xr_reach == 0.55 || self.xr_reach == 1.0) {
-            log::info!("Horizon VR: terrain reach {:.0}% (frame {frame_ms:.1} ms of {target:.1})", self.xr_reach * 100.0);
+        if (self.xr_reach - before).abs() > 0.001 && (self.xr_reach == 0.55 || self.xr_reach == 1.0)
+        {
+            log::info!(
+                "Horizon VR: terrain reach {:.0}% (frame {frame_ms:.1} ms of {target:.1})",
+                self.xr_reach * 100.0
+            );
         }
     }
     /// Development builds that send their log (HORIZON_LOG_URL) also save what the left
@@ -8948,7 +9009,12 @@ impl Renderer {
         // frames in those 2 s).
         static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
         let Some(every) = *EVERY.get_or_init(|| {
-            std::env::var("HORIZON_XR_EYE_SECS").ok()?.trim().parse().ok().filter(|s| *s > 0)
+            std::env::var("HORIZON_XR_EYE_SECS")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|s| *s > 0)
         }) else {
             return;
         };
@@ -8969,10 +9035,9 @@ impl Renderer {
     #[cfg(any(target_os = "android", target_os = "windows"))]
     fn xr_draw_hud(&mut self, frame: &Frame, panel: horizon_xr::Panel) {
         let size = [self.config.width, self.config.height];
-        let fits = self
-            .xr_hud
-            .as_ref()
-            .is_some_and(|t| [t.width(), t.height()] == size && t.format() == self.output.frame.format);
+        let fits = self.xr_hud.as_ref().is_some_and(|t| {
+            [t.width(), t.height()] == size && t.format() == self.output.frame.format
+        });
         if !fits {
             self.xr_hud = Some(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Horizon VR HUD"),
@@ -8985,7 +9050,8 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.output.frame.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }));
         }
@@ -9810,7 +9876,14 @@ impl Renderer {
             },
             stereo_lens: match self.xr_eyes {
                 Some(eyes) => eyes.map(|e| [e.aspect, e.tan_half_fov, 0.0, 0.0]),
-                None => [[views.primary().aspect, views.primary().tan_half_fov, 0.0, 0.0]; 2],
+                None => {
+                    [[
+                        views.primary().aspect,
+                        views.primary().tan_half_fov,
+                        0.0,
+                        0.0,
+                    ]; 2]
+                }
             },
         };
         self.uploads
@@ -10377,7 +10450,8 @@ impl Renderer {
         // then the cutout ones (`Part`), each solid pass drawing its own:
         // `[..opaque_draws]`, then the rest; phase 2 likewise. A fading list's
         // quads all draw in the cutout pass.
-        let split_solid = (tiled_solid_gpu(&self.info) && !msaa_on) || split_solid_on(self.info.backend, self.gpu_culling.is_none());
+        let split_solid = (tiled_solid_gpu(&self.info) && !msaa_on)
+            || split_solid_on(self.info.backend, self.gpu_culling.is_none());
         let parts = |fading: bool| -> &'static [(u8, Quads)] {
             match (split_solid, fading) {
                 (false, _) => &[(0, Quads::All)],
@@ -11858,8 +11932,8 @@ impl Renderer {
             || oit_on
             || native_render::needs().world_depth
             || fg;
-            // VR's arms and held items are behind what the world put nearer (`draw_overlay`).
-            || self.xr_view.is_some();
+        // VR's arms and held items are behind what the world put nearer (`draw_overlay`).
+        || self.xr_view.is_some();
         // The pack's program reads the vertices this frame's draws bind.
         let pack_draws_terrain = pack_terrain && flat_frame == self.pack_terrain_flat;
         // The shadow camera's lists, drawn by the pack's shadow programs.
@@ -12033,7 +12107,7 @@ impl Renderer {
                     .as_ref()
                     .map_or([0.0, 1.0, 0.0], |view| view.light.to_array()),
                 camera: frame.camera.to_array().map(|c| c as f32),
-                shadow_cache: frame.shadow_cache,
+                shadow_cache: frame.shadow_cache || crate::graphics::adreno_vulkan(),
                 shadow_scene_revision: frame.shadow_scene_revision,
                 ticks: frame.ticks,
             });
@@ -12214,7 +12288,8 @@ impl Renderer {
         // Two solid passes only where a discard costs the GPU its hidden surface
         // removal: Apple's tiled GPUs, behind Metal. Elsewhere the second pass
         // would double the solid draw calls and vertex work for nothing.
-        let split_solid = (tiled_solid_gpu(&self.info) && !msaa_on) || split_solid_on(self.info.backend, self.gpu_culling.is_none());
+        let split_solid = (tiled_solid_gpu(&self.info) && !msaa_on)
+            || split_solid_on(self.info.backend, self.gpu_culling.is_none());
         let translucent_pipeline = material.map_or(&self.translucent, |m| m.translucent);
         let pack_flat = material.and_then(|m| m.flat);
         let pack_flat_msaa = material
@@ -12269,6 +12344,28 @@ impl Renderer {
             } else {
                 vis.fit(&self.device, [depth.width(), depth.height()], flat)
             };
+        }
+        // A pack material's solid terrain through the visibility buffer (`visbuffer`): flat
+        // frames whose material built its ID/resolve pipelines, without MSAA, a pack drawing
+        // terrain itself, or GPU culling (its phase 2 has no pack IDs yet). The pack's shadow
+        // pass draws its own lists either way.
+        let mut pack_vis_frame = flat_frame
+            && !mesh_frame
+            && !msaa_on
+            && !frame.title
+            && !pack_draws_terrain
+            && cull.is_none()
+            && !pack_vrs_env()
+            && material.is_some_and(|m| m.vis.is_some())
+            && self
+                .arena
+                .page_buffers()
+                .all(|(page, _)| page < visbuffer::MAX_PAGES)
+            && self.visbuf.is_some();
+        if pack_vis_frame && let (Some(vis), Some(flat)) = (&mut self.visbuf, &self.flat) {
+            let depth = world_depth.texture();
+            pack_vis_frame =
+                vis.fit(&self.device, [depth.width(), depth.height()], flat) && vis.look_ready();
         }
         // Gather geometry only at the main sky pass's admission point. The pack ownership is
         // known now, and the upload must be encoded before opening the pass that reads it.
@@ -12486,6 +12583,55 @@ impl Renderer {
                 .filter(|_| (flat_frame || mesh_frame) && !pack_draws_terrain)
             {
                 _ if pack_draws_terrain => {
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                }
+                // A pack material's visibility buffer: the sky (and the surface pass's clear)
+                // stay; the solid calls draw their IDs, looks and depth with the material's
+                // vertex work, then the resolve shades the material once per pixel, and the
+                // world pass goes on over both.
+                Some(flat) if pack_vis_frame => {
+                    let layers = material.as_ref().expect("a pack visibility frame");
+                    let vis_layers = layers.vis.expect("built pack visibility pipelines");
+                    drop(pass);
+                    let mut ids = self
+                        .visbuf
+                        .as_ref()
+                        .expect("a pack visibility frame")
+                        .id_pass_pack(&mut encoder, world_depth);
+                    ids.set_bind_group(0, &self.group, &[]);
+                    pack_frame(&mut ids);
+                    let vertices = flat_vertices(&self.arena, self.translucent_arena.as_ref());
+                    let [opaque, cutout, _] = flat.pass_calls;
+                    ids.set_pipeline(vis_layers.id_opaque);
+                    flat.draw_paged(&mut ids, &flat.calls[..opaque], vertices);
+                    ids.set_pipeline(vis_layers.id_cutout);
+                    flat.draw_paged(&mut ids, &flat.calls[cutout..flat.phase1_calls], vertices);
+                    drop(ids);
+                    self.visbuf
+                        .as_mut()
+                        .expect("a pack visibility frame")
+                        .resolve_pack(
+                            &self.device,
+                            &mut encoder,
+                            world_view,
+                            surface,
+                            &self.group,
+                            layers,
+                            vis_layers.resolve,
+                            flat,
+                            &self.arena,
+                        );
+                    pass = world_pass_after_culling(
+                        &mut encoder,
+                        world_view,
+                        world_depth,
+                        keep_depth,
+                        self.own_timing.as_mut(),
+                        "World after visibility buffer",
+                        world_pixels,
+                    );
+                    pass.set_bind_group(0, &self.group, &[]);
+                    pack_frame(&mut pass);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 }
                 // The visibility buffer: the sky stays in the world pass's colour; the solid
@@ -12800,11 +12946,7 @@ impl Renderer {
                         // A pack's split: its discard-free opaque entry for the opaque
                         // phase (HSR on tiled GPUs), its solid pipeline for the cutout.
                         Some(m) if split_solid && depth_solid.is_none() => &[
-                            (
-                                m.solid_opaque,
-                                0..opaque,
-                                phase1_draws..phase2_cutout,
-                            ),
+                            (m.solid_opaque, 0..opaque, phase1_draws..phase2_cutout),
                             (
                                 solid_pipeline,
                                 cutout..phase1_draws,
@@ -14526,8 +14668,15 @@ impl Renderer {
         if let (Some(views), Some(panel)) = (self.xr_view, horizon_xr::menu_panel())
             && self.xr_hud.is_some()
         {
-            if self.xr_panel.as_ref().is_none_or(|p| p.format() != self.output.frame.format) {
-                self.xr_panel = Some(xr_panel::XrPanel::new(&self.device, self.output.frame.format));
+            if self
+                .xr_panel
+                .as_ref()
+                .is_none_or(|p| p.format() != self.output.frame.format)
+            {
+                self.xr_panel = Some(xr_panel::XrPanel::new(
+                    &self.device,
+                    self.output.frame.format,
+                ));
             }
             if let (Some(pass), Some(image)) = (&self.xr_panel, &self.xr_hud) {
                 pass.draw(
@@ -14548,7 +14697,11 @@ impl Renderer {
             let behind_world = self
                 .xr_view
                 .filter(|_| overlay.real && self.hdr.is_none() && !frame.title)
-                .and_then(|_| self.world_post.depth_at([self.config.width, self.config.height]).cloned());
+                .and_then(|_| {
+                    self.world_post
+                        .depth_at([self.config.width, self.config.height])
+                        .cloned()
+                });
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: view_target,
                 resolve_target: None,
@@ -15082,15 +15235,27 @@ fn off_centre_projection([left, right, up, down]: [f32; 4], far: f32) -> Mat4 {
 /// VR: `hand` with each arm's span (`horizon_xr::hand_catch_up`) moved by its side's move
 /// (left, right), normals turned with it.
 #[cfg(any(target_os = "android", target_os = "windows"))]
-fn xr_hands_caught_up(hand: &[Vertex], spans: &[(u32, u32, bool)], moves: [Option<Mat4>; 2]) -> Vec<Vertex> {
+fn xr_hands_caught_up(
+    hand: &[Vertex],
+    spans: &[(u32, u32, bool)],
+    moves: [Option<Mat4>; 2],
+) -> Vec<Vertex> {
     let mut out = hand.to_vec();
     for &(start, end, left) in spans {
-        let Some(m) = moves[usize::from(!left)] else { continue };
+        let Some(m) = moves[usize::from(!left)] else {
+            continue;
+        };
         let end = (end as usize).min(out.len());
-        let Some(span) = out.get_mut(start as usize..end) else { continue };
+        let Some(span) = out.get_mut(start as usize..end) else {
+            continue;
+        };
         for v in span {
             v.pos = m.transform_point3(Vec3::from(v.pos)).to_array();
-            let n = m.transform_vector3(Vec3::new(f32::from(v.normal[0]), f32::from(v.normal[1]), f32::from(v.normal[2])));
+            let n = m.transform_vector3(Vec3::new(
+                f32::from(v.normal[0]),
+                f32::from(v.normal[1]),
+                f32::from(v.normal[2]),
+            ));
             let n = n.round().clamp(Vec3::splat(-127.0), Vec3::splat(127.0));
             v.normal = [n.x as i8, n.y as i8, n.z as i8, v.normal[3]];
         }
@@ -15190,7 +15355,10 @@ fn fake_xr_fov() -> Option<[f32; 4]> {
     static FOV: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
     *FOV.get_or_init(|| {
         let value = std::env::var("HORIZON_FAKE_XR").ok()?;
-        let parts: Vec<f32> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        let parts: Vec<f32> = value
+            .split(',')
+            .filter_map(|p| p.trim().parse().ok())
+            .collect();
         Some(match parts[..] {
             [left, right, up, down] => [left, right, up, down],
             _ => [-1.07, 0.81, 0.93, -1.14],

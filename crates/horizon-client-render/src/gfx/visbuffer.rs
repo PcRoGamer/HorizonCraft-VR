@@ -184,6 +184,18 @@ pub fn wanted(device: &wgpu::Device) -> bool {
         && device.limits().max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS
 }
 
+/// Whether pack materials take the visibility buffer on this device: by default on Adreno
+/// behind Vulkan (measured there), `HORIZON_PACK_VISBUFFER=1` anywhere, `=0` nowhere. Its
+/// terrain shades once per pixel in the resolve instead of per fragment drawn.
+pub fn wanted_pack(device: &wgpu::Device, adreno_vulkan: bool) -> bool {
+    let on = match std::env::var("HORIZON_PACK_VISBUFFER").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => adreno_vulkan,
+    };
+    on && device.limits().max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS
+}
+
 pub struct Visbuffer {
     /// Pass 1 over the quads `fs_opaque` draws (no discard) and the rest.
     opaque: wgpu::RenderPipeline,
@@ -205,6 +217,15 @@ pub struct Visbuffer {
     page_sync: PageTableSync,
     /// Cached pass-2 resolve bind groups keyed by `(ids_generation, blocks, origins, pages)`.
     resolve_cache: ResolveGroupCache<wgpu::Buffer, wgpu::BindGroup>,
+    /// A pack resolve's side-band textures beside `ids`: each quad's look words (`look_x`,
+    /// `look_y`), fitted with `ids` (`fit_page_count`) and written by its ID pass. None
+    /// until fitted, or where they had no room (then no pack frame takes the buffer).
+    look_ids: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// Pass 2's group 1 for a pack's resolve: `page_layout` plus the look side-bands at
+    /// bindings 20 and 21 (19 is the flat draws' arena page in the pack's module).
+    pack_layout: wgpu::BindGroupLayout,
+    /// Cached pack resolve bind groups, against `pack_layout` (their own cache).
+    pack_cache: ResolveGroupCache<wgpu::Buffer, wgpu::BindGroup>,
     /// The size the IDs or block tables had no room at (#13624).
     no_room: Option<[u32; 2]>,
 }
@@ -261,6 +282,24 @@ impl Visbuffer {
         let page_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Visibility buffer pages"),
             entries: &entries,
+        });
+        let texture = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: fragment,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let pack_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Visibility buffer pack pages"),
+            entries: &entries
+                .iter()
+                .cloned()
+                .chain([texture(4 + PAGE_SLOTS), texture(5 + PAGE_SLOTS)])
+                .collect::<Vec<_>>(),
         });
         let id_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Visibility buffer IDs"),
@@ -354,6 +393,9 @@ impl Visbuffer {
             ids_generation: 0,
             page_sync: PageTableSync::new(),
             resolve_cache: ResolveGroupCache::new(),
+            look_ids: None,
+            pack_layout,
+            pack_cache: ResolveGroupCache::new(),
             no_room: None,
         }
     }
@@ -387,6 +429,7 @@ impl Visbuffer {
     pub fn clear(&mut self) {
         self.page_sync.clear();
         self.resolve_cache.clear();
+        self.pack_cache.clear();
     }
 
     /// Forgets copied block-table generations and cached resolve bind groups after an abandoned
@@ -400,6 +443,7 @@ impl Visbuffer {
     pub fn trim(&mut self, live: impl Fn(u32) -> bool) {
         self.page_sync.trim(&live);
         self.resolve_cache.trim(&live);
+        self.pack_cache.trim(&live);
     }
 
     fn fit_page_count(&mut self, device: &wgpu::Device, size: [u32; 2], pages: u32) -> bool {
@@ -429,14 +473,28 @@ impl Visbuffer {
         self.ids = None;
         self.ids_generation = self.ids_generation.wrapping_add(1);
         self.resolve_cache.clear();
+        self.pack_cache.clear();
+        self.look_ids = None;
         self.ids = made(device, Kind::Visibility, || Self::ids(device, size));
+        if self.ids.is_some() {
+            self.look_ids = made(device, Kind::Visibility, || {
+                (
+                    Self::uint_tex(device, size, "Visibility buffer pack look x"),
+                    Self::uint_tex(device, size, "Visibility buffer pack look y"),
+                )
+            });
+        }
         self.no_room = self.ids.is_none().then_some(size);
         self.ids.is_some()
     }
 
     fn ids(device: &wgpu::Device, size: [u32; 2]) -> (wgpu::TextureView, [u32; 2]) {
+        (Self::uint_tex(device, size, "Visibility buffer IDs"), size)
+    }
+
+    fn uint_tex(device: &wgpu::Device, size: [u32; 2], label: &str) -> wgpu::TextureView {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Visibility buffer IDs"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: size[0].max(1),
                 height: size[1].max(1),
@@ -449,7 +507,7 @@ impl Visbuffer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        (texture.create_view(&Default::default()), size)
+        texture.create_view(&Default::default())
     }
 
     /// Pass 1's render pass over the world's `depth`: the IDs cleared (`clear`, phase 1) or
@@ -680,6 +738,217 @@ impl Visbuffer {
                 .resolve_cache
                 .get(chunk)
                 .expect("active resolve bind group populated");
+            pass.set_bind_group(1, group, &[]);
+            let chunk_u32 = chunk as u32;
+            pass.draw(0..3, chunk_u32..chunk_u32 + 1);
+        }
+    }
+
+    /// Whether the pack side-band textures are fitted (`fit` made them beside the IDs).
+    pub fn look_ready(&self) -> bool {
+        self.look_ids.is_some()
+    }
+
+    /// The group 1 layout a pack's resolve binds (`pack_layout`).
+    pub fn pack_page_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.pack_layout
+    }
+
+    /// A pack material's pass 1 over the world's depth (`id_pass` with the look side-bands):
+    /// the IDs and each quad's look words, cleared, beside the depth loaded from the sky pass.
+    pub fn id_pass_pack<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::RenderPass<'e> {
+        let (ids, _) = self.ids.as_ref().expect("fitted before the world pass");
+        let (look_x, look_y) = self
+            .look_ids
+            .as_ref()
+            .expect("fitted before the world pass");
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Horizon pack visibility buffer"),
+            timestamp_writes: None,
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: ids,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: look_x,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: look_y,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// Shades a pack material's solid terrain into `target` (and `surface`, loaded: the sky
+    /// pass and its clear are already there), once per pixel the IDs name. `terrain` is
+    /// terrain.wgsl's group 0; `layers` binds the pack's frame at group 3.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_pack(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        surface: Option<&wgpu::TextureView>,
+        terrain: &wgpu::BindGroup,
+        layers: &super::external::TerrainLayers<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        flat: &Flat,
+        arena: &Arena,
+    ) {
+        let (Some((ids, _)), Some((blocks, _)), Some((look_x, look_y))) =
+            (&self.ids, &self.blocks, &self.look_ids)
+        else {
+            return;
+        };
+        let mut pages = [0u32; MAX_PAGES as usize];
+        let len = collect_sorted_pages(
+            flat.calls[..flat.solid_calls].iter().map(|c| c.page),
+            &mut pages,
+        );
+        let pages = &pages[..len];
+        let Some(&any) = pages.iter().find(|&&p| p < MAX_PAGES) else {
+            return;
+        };
+        let table = self.blocks_per_page * 4;
+        let mut active_chunks = [false; MAX_CHUNKS];
+        for &page in pages {
+            if page >= MAX_PAGES {
+                continue;
+            }
+            active_chunks[(page / PAGE_SLOTS) as usize] = true;
+            if let (Some(from), Some(generation)) =
+                (flat.block_table(page), flat.block_table_generation(page))
+                && self.page_sync.needs_copy(page, generation)
+            {
+                encoder.copy_buffer_to_buffer(from, 0, blocks, u64::from(page) * table, table);
+                self.page_sync.mark_copied(page, generation);
+            }
+        }
+        let fallback = (0..MAX_PAGES).find(|&p| arena.has_page(p)).unwrap_or(any);
+        let origins = flat.origins();
+        for (chunk, &active) in active_chunks.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let base_page = chunk as u32 * PAGE_SLOTS;
+            let bound_pages: [u32; PAGE_SLOTS as usize] = std::array::from_fn(|slot| {
+                let page = base_page + slot as u32;
+                if arena.has_page(page) { page } else { fallback }
+            });
+            let page_buffers: [&wgpu::Buffer; PAGE_SLOTS as usize] =
+                std::array::from_fn(|slot| arena.buffer(bound_pages[slot]));
+            self.pack_cache.ensure(
+                chunk,
+                self.ids_generation,
+                blocks,
+                origins,
+                &page_buffers,
+                bound_pages,
+                || {
+                    let entries: [wgpu::BindGroupEntry<'_>; STORAGE_BUFFERS as usize + 3] =
+                        std::array::from_fn(|i| match i {
+                            0 => wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: blocks.as_entire_binding(),
+                            },
+                            1 => wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: origins.as_entire_binding(),
+                            },
+                            idx if idx < 2 + PAGE_SLOTS as usize => wgpu::BindGroupEntry {
+                                binding: idx as u32,
+                                resource: page_buffers[idx - 2].as_entire_binding(),
+                            },
+                            idx if idx == 2 + PAGE_SLOTS as usize => wgpu::BindGroupEntry {
+                                binding: idx as u32,
+                                resource: wgpu::BindingResource::TextureView(ids),
+                            },
+                            idx if idx == 3 + PAGE_SLOTS as usize => wgpu::BindGroupEntry {
+                                binding: 4 + PAGE_SLOTS,
+                                resource: wgpu::BindingResource::TextureView(look_x),
+                            },
+                            _ => wgpu::BindGroupEntry {
+                                binding: 5 + PAGE_SLOTS,
+                                resource: wgpu::BindingResource::TextureView(look_y),
+                            },
+                        });
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Visibility buffer pack pages"),
+                        layout: &self.pack_layout,
+                        entries: &entries,
+                    })
+                },
+            );
+        }
+        let attachments = [
+            Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            }),
+            surface.map(|view| wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            }),
+        ];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Horizon pack visibility resolve"),
+            timestamp_writes: None,
+            color_attachments: &attachments,
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, terrain, &[]);
+        layers.bind(&mut pass);
+        for (chunk, &active) in active_chunks.iter().enumerate() {
+            if !active {
+                continue;
+            }
+            let group = self
+                .pack_cache
+                .get(chunk)
+                .expect("active pack resolve bind group populated");
             pass.set_bind_group(1, group, &[]);
             let chunk_u32 = chunk as u32;
             pass.draw(0..3, chunk_u32..chunk_u32 + 1);

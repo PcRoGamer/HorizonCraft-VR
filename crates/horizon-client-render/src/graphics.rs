@@ -835,9 +835,26 @@ impl Graphics {
 }
 /// VR: leaves left at `Off` cull the faces only seen through two leaves (`Hidden`): a
 /// crown looks the same from outside, with far fewer faces for the headset to draw twice.
+/// Adreno behind Vulkan, as the renderer found it at device open (`gfx` sets it): there the
+/// mesher's hidden leaf faces and the shadow cache default on, measured on an X1-85.
+static ADRENO_VULKAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the device is Adreno behind Vulkan (see [`adreno_vulkan`]).
+pub fn set_adreno_vulkan(on: bool) {
+    ADRENO_VULKAN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the device is Adreno behind Vulkan, as [`set_adreno_vulkan`] recorded it.
+pub fn adreno_vulkan() -> bool {
+    ADRENO_VULKAN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn vr_leaf_culling(mode: LeafCullingMode) -> LeafCullingMode {
     #[cfg(target_os = "android")]
     if mode == LeafCullingMode::Off && horizon_xr::active() {
+        return LeafCullingMode::Hidden;
+    }
+    if mode == LeafCullingMode::Off && adreno_vulkan() {
         return LeafCullingMode::Hidden;
     }
     mode

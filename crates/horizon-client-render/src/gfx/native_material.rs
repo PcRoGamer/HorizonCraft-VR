@@ -307,6 +307,317 @@ fn horizon_material_solid_sampled(in: HorizonMaterialOut, multisampled: bool) ->
 }
 ";
 
+/// The visibility-buffer entries of a pack's solid terrain (`gfx/visbuffer.rs`): pass 1 draws
+/// the flat calls with the material's own vertex work, writing each quad's ID and its look
+/// beside the depth (no colour, no material); pass 2 shades the material once per pixel the
+/// IDs name, rebuilding the material's varyings from the quad's corners as the vertex shaders
+/// compute them. Built only where pass 2 needs nothing pass 1 cannot carry: no
+/// `[displacement]` grid, no traced scene, no `lit_tint`/`shaded_tint`/light-source inputs,
+/// and `[material] coverage = engine`, whose cut pass 1 repeats (`horizon_material_covers`'s
+/// texture alpha; pass 2's material makes it again, as in the usual draws).
+const VIS_ENTRIES: &str = "
+// Pass 1's varyings: the clip position the material's vertex work gives, the quad's ID
+// (`visbuffer`'s bits) and its look's two words flat, and the cutout test's uv and layer.
+struct HorizonMaterialVisOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) id: u32,
+    @location(1) @interpolate(flat) look_x: u32,
+    @location(2) @interpolate(flat) look_y: u32,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) layer: u32,
+}
+struct HorizonMaterialVisIds {
+    @location(0) id: u32,
+    @location(1) look_x: u32,
+    @location(2) look_y: u32,
+}
+fn horizon_vis_id(page: u32, s: horizon_terrain_SectionCorner) -> u32 {
+    let at = 0x80000000u | ((page & 0x3fu) << 24u);
+    if s.packed {
+        return at | 0x40000000u | s.slot;
+    }
+    return at | (s.slot >> 2u);
+}
+fn horizon_material_vis_corner(vertex: u32, page: u32, opaque: bool) -> HorizonMaterialVisOut {
+    let s = horizon_terrain_section_corner(vertex);
+    let origin = horizon_corner_origin(s);
+    let c = horizon_terrain_corner_inputs(s.c);
+    var vo: HorizonMaterialVisOut;
+    if horizon_terrain_opaque_quad(c.layer, origin.w) != opaque {
+        vo.clip = vec4(2.0, 2.0, 2.0, 1.0);
+        return vo;
+    }
+    let out = horizon_material_vertex(c.position, horizon_terrain_terrain_uv(c.uv, origin.w),
+        c.layer, c.color, c.light, origin, s.slot, vertex & 3u);
+    vo.clip = out.clip;
+    vo.id = horizon_vis_id(page, s);
+    let look = horizon_look(s.slot);
+    vo.look_x = look.x;
+    vo.look_y = look.y;
+    vo.uv = out.uv;
+    vo.layer = out.layer;
+    return vo;
+}
+@vertex fn horizon_material_vs_vis_opaque(@builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) page: u32) -> HorizonMaterialVisOut {
+    return horizon_material_vis_corner(vertex, page, true);
+}
+@vertex fn horizon_material_vs_vis_cutout(@builtin(vertex_index) vertex: u32,
+    @builtin(instance_index) page: u32) -> HorizonMaterialVisOut {
+    return horizon_material_vis_corner(vertex, page, false);
+}
+@fragment fn horizon_material_fs_vis_id(in: HorizonMaterialVisOut) -> HorizonMaterialVisIds {
+    return HorizonMaterialVisIds(in.id, in.look_x, in.look_y);
+}
+@fragment fn horizon_material_fs_vis_cutout(in: HorizonMaterialVisOut) -> HorizonMaterialVisIds {
+    if horizon_terrain_sprite(in.uv, in.layer & 0x7fffu).a < 0.5 && (in.layer & 0x8000u) == 0u {
+        discard;
+    }
+    return HorizonMaterialVisIds(in.id, in.look_x, in.look_y);
+}
+// Pass 2's group 1 past the flat draws' bindings 0, 1 and 19 (`horizon_terrain_block_slots`,
+// `horizon_terrain_slot_origins`, `horizon_terrain_arena_page`): the pages in groups of 16,
+// the IDs, and each quad's look words pass 1 wrote beside them.
+override VIS_BLOCKS_PER_PAGE: u32 = 1u;
+@group(1) @binding(2) var<storage, read> horizon_vis_page_0: array<vec4<u32>>;
+@group(1) @binding(3) var<storage, read> horizon_vis_page_1: array<vec4<u32>>;
+@group(1) @binding(4) var<storage, read> horizon_vis_page_2: array<vec4<u32>>;
+@group(1) @binding(5) var<storage, read> horizon_vis_page_3: array<vec4<u32>>;
+@group(1) @binding(6) var<storage, read> horizon_vis_page_4: array<vec4<u32>>;
+@group(1) @binding(7) var<storage, read> horizon_vis_page_5: array<vec4<u32>>;
+@group(1) @binding(8) var<storage, read> horizon_vis_page_6: array<vec4<u32>>;
+@group(1) @binding(9) var<storage, read> horizon_vis_page_7: array<vec4<u32>>;
+@group(1) @binding(10) var<storage, read> horizon_vis_page_8: array<vec4<u32>>;
+@group(1) @binding(11) var<storage, read> horizon_vis_page_9: array<vec4<u32>>;
+@group(1) @binding(12) var<storage, read> horizon_vis_page_10: array<vec4<u32>>;
+@group(1) @binding(13) var<storage, read> horizon_vis_page_11: array<vec4<u32>>;
+@group(1) @binding(14) var<storage, read> horizon_vis_page_12: array<vec4<u32>>;
+@group(1) @binding(15) var<storage, read> horizon_vis_page_13: array<vec4<u32>>;
+@group(1) @binding(16) var<storage, read> horizon_vis_page_14: array<vec4<u32>>;
+@group(1) @binding(17) var<storage, read> horizon_vis_page_15: array<vec4<u32>>;
+@group(1) @binding(18) var horizon_vis_ids: texture_2d<u32>;
+@group(1) @binding(20) var horizon_vis_look_x: texture_2d<u32>;
+@group(1) @binding(21) var horizon_vis_look_y: texture_2d<u32>;
+// A quad's 96 bytes, six 16-byte words from `i` on, of the page in `slot` (`visbuffer`'s
+// `vis_quad`, one switch for all of them).
+struct HorizonMaterialVisQuad {
+    q: array<vec4<u32>, 6>,
+}
+fn horizon_vis_quad(slot: u32, i: u32) -> HorizonMaterialVisQuad {
+    switch slot {
+        case 0u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_0[i], horizon_vis_page_0[i + 1u],
+                horizon_vis_page_0[i + 2u], horizon_vis_page_0[i + 3u], horizon_vis_page_0[i + 4u],
+                horizon_vis_page_0[i + 5u]));
+        }
+        case 1u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_1[i], horizon_vis_page_1[i + 1u],
+                horizon_vis_page_1[i + 2u], horizon_vis_page_1[i + 3u], horizon_vis_page_1[i + 4u],
+                horizon_vis_page_1[i + 5u]));
+        }
+        case 2u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_2[i], horizon_vis_page_2[i + 1u],
+                horizon_vis_page_2[i + 2u], horizon_vis_page_2[i + 3u], horizon_vis_page_2[i + 4u],
+                horizon_vis_page_2[i + 5u]));
+        }
+        case 3u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_3[i], horizon_vis_page_3[i + 1u],
+                horizon_vis_page_3[i + 2u], horizon_vis_page_3[i + 3u], horizon_vis_page_3[i + 4u],
+                horizon_vis_page_3[i + 5u]));
+        }
+        case 4u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_4[i], horizon_vis_page_4[i + 1u],
+                horizon_vis_page_4[i + 2u], horizon_vis_page_4[i + 3u], horizon_vis_page_4[i + 4u],
+                horizon_vis_page_4[i + 5u]));
+        }
+        case 5u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_5[i], horizon_vis_page_5[i + 1u],
+                horizon_vis_page_5[i + 2u], horizon_vis_page_5[i + 3u], horizon_vis_page_5[i + 4u],
+                horizon_vis_page_5[i + 5u]));
+        }
+        case 6u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_6[i], horizon_vis_page_6[i + 1u],
+                horizon_vis_page_6[i + 2u], horizon_vis_page_6[i + 3u], horizon_vis_page_6[i + 4u],
+                horizon_vis_page_6[i + 5u]));
+        }
+        case 7u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_7[i], horizon_vis_page_7[i + 1u],
+                horizon_vis_page_7[i + 2u], horizon_vis_page_7[i + 3u], horizon_vis_page_7[i + 4u],
+                horizon_vis_page_7[i + 5u]));
+        }
+        case 8u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_8[i], horizon_vis_page_8[i + 1u],
+                horizon_vis_page_8[i + 2u], horizon_vis_page_8[i + 3u], horizon_vis_page_8[i + 4u],
+                horizon_vis_page_8[i + 5u]));
+        }
+        case 9u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_9[i], horizon_vis_page_9[i + 1u],
+                horizon_vis_page_9[i + 2u], horizon_vis_page_9[i + 3u], horizon_vis_page_9[i + 4u],
+                horizon_vis_page_9[i + 5u]));
+        }
+        case 10u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_10[i], horizon_vis_page_10[i + 1u],
+                horizon_vis_page_10[i + 2u], horizon_vis_page_10[i + 3u], horizon_vis_page_10[i + 4u],
+                horizon_vis_page_10[i + 5u]));
+        }
+        case 11u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_11[i], horizon_vis_page_11[i + 1u],
+                horizon_vis_page_11[i + 2u], horizon_vis_page_11[i + 3u], horizon_vis_page_11[i + 4u],
+                horizon_vis_page_11[i + 5u]));
+        }
+        case 12u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_12[i], horizon_vis_page_12[i + 1u],
+                horizon_vis_page_12[i + 2u], horizon_vis_page_12[i + 3u], horizon_vis_page_12[i + 4u],
+                horizon_vis_page_12[i + 5u]));
+        }
+        case 13u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_13[i], horizon_vis_page_13[i + 1u],
+                horizon_vis_page_13[i + 2u], horizon_vis_page_13[i + 3u], horizon_vis_page_13[i + 4u],
+                horizon_vis_page_13[i + 5u]));
+        }
+        case 14u: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_14[i], horizon_vis_page_14[i + 1u],
+                horizon_vis_page_14[i + 2u], horizon_vis_page_14[i + 3u], horizon_vis_page_14[i + 4u],
+                horizon_vis_page_14[i + 5u]));
+        }
+        default: {
+            return HorizonMaterialVisQuad(array(horizon_vis_page_15[i], horizon_vis_page_15[i + 1u],
+                horizon_vis_page_15[i + 2u], horizon_vis_page_15[i + 3u], horizon_vis_page_15[i + 4u],
+                horizon_vis_page_15[i + 5u]));
+        }
+    }
+}
+struct HorizonMaterialVisResolveOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) chunk: u32,
+}
+@vertex fn horizon_material_vs_vis_resolve(@builtin(vertex_index) i: u32,
+    @builtin(instance_index) chunk: u32) -> HorizonMaterialVisResolveOut {
+    let p = vec2(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1));
+    var out: HorizonMaterialVisResolveOut;
+    out.clip = vec4(p, 0.0, 1.0);
+    out.chunk = chunk;
+    return out;
+}
+// A framebuffer position's NDC (the world pass draws to the whole target).
+fn horizon_vis_ndc(at: vec2<f32>, size: vec2<f32>) -> vec2<f32> {
+    return vec2(at.x / size.x * 2.0 - 1.0, 1.0 - at.y / size.y * 2.0);
+}
+// Perspective-correct barycentrics of the point at NDC `p` on the triangle with clip-space
+// corners a, b, c (x, y, w): homogeneous 2D rasterisation (`visbuffer`'s `vis_bary`).
+fn horizon_vis_bary(rows: mat3x3<f32>, p: vec2<f32>) -> vec3<f32> {
+    let l = vec3(p, 1.0) * rows;
+    let sum = l.x + l.y + l.z;
+    if abs(sum) < 1e-30 {
+        return vec3(-1.0);
+    }
+    return l / sum;
+}
+fn horizon_vis_rows(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> mat3x3<f32> {
+    return mat3x3(cross(b, c), cross(c, a), cross(a, b));
+}
+// One corner's material varyings, as `horizon_material_vertex` computes them from the look
+// pass 1 wrote: the pack's vertex work included, so waving plants shade where they moved.
+fn horizon_vis_material_corner(ac: horizon_terrain_ArenaCorner, origin: vec4<f32>,
+    look: vec2<u32>, corner_index: u32) -> HorizonMaterialOut {
+    let c = horizon_terrain_corner_inputs(ac);
+    let uv = horizon_terrain_terrain_uv(c.uv, origin.w);
+    let ao = horizon_look_ao(look, corner_index);
+    let pos = horizon_material_displace(c.position + origin.xyz, uv, c.layer, c.color, c.light,
+        look, ao);
+    return horizon_material_out(pos, uv, c.layer, c.color, vec2<f32>(c.light), look, ao);
+}
+@fragment fn horizon_material_fs_vis_resolve(in: HorizonMaterialVisResolveOut) -> HorizonMaterialSolid {
+    let pixel = vec2<i32>(floor(in.clip.xy));
+    let id = textureLoad(horizon_vis_ids, pixel, 0).x;
+    let page = (id >> 24u) & 0x3fu;
+    if (id & 0x80000000u) == 0u || page / 16u != in.chunk {
+        discard;
+    }
+    let slot = page % 16u;
+    let index = id & 0xffffffu;
+    var first = 4u * index;
+    var record = false;
+    var lo = vec3(0u);
+    var hi = vec3(0u);
+    if (id & 0x40000000u) != 0u {
+        first = index;
+        let w = horizon_vis_quad(slot, (6u * index) >> 2u).q;
+        let middle = ((6u * index) & 3u) != 0u;
+        lo = select(w[0].xyz, vec3(w[0].zw, w[1].x), middle);
+        hi = select(vec3(w[0].w, w[1].xy), w[1].yzw, middle);
+        record = (hi.z & 0x80000000u) == 0u;
+        if !record {
+            first = index + lo.x;
+        }
+    }
+    let block = select(index >> 4u, index >> 6u, (id & 0x40000000u) != 0u);
+    let origin = horizon_terrain_slot_origins[
+        horizon_terrain_block_slots[page * VIS_BLOCKS_PER_PAGE + block]];
+    var a0: horizon_terrain_ArenaCorner;
+    var a1: horizon_terrain_ArenaCorner;
+    var a2: horizon_terrain_ArenaCorner;
+    var a3: horizon_terrain_ArenaCorner;
+    if record {
+        a0 = horizon_terrain_packed_corner(lo, hi, 0u);
+        a1 = horizon_terrain_packed_corner(lo, hi, 1u);
+        a2 = horizon_terrain_packed_corner(lo, hi, 2u);
+        a3 = horizon_terrain_packed_corner(lo, hi, 3u);
+    } else {
+        let words = horizon_vis_quad(slot, 6u * (first >> 2u)).q;
+        a0 = horizon_terrain_ArenaCorner(words[0].xyz, vec3(words[0].w, words[1].x, words[1].y));
+        a1 = horizon_terrain_ArenaCorner(vec3(words[1].z, words[1].w, words[2].x), words[2].yzw);
+        a2 = horizon_terrain_ArenaCorner(words[3].xyz, vec3(words[3].w, words[4].x, words[4].y));
+        a3 = horizon_terrain_ArenaCorner(vec3(words[4].z, words[4].w, words[5].x), words[5].yzw);
+    }
+    let look = vec2<u32>(textureLoad(horizon_vis_look_x, pixel, 0).x,
+        textureLoad(horizon_vis_look_y, pixel, 0).x);
+    let o0 = horizon_vis_material_corner(a0, origin, look, 0u);
+    let o1 = horizon_vis_material_corner(a1, origin, look, 1u);
+    let o2 = horizon_vis_material_corner(a2, origin, look, 2u);
+    let o3 = horizon_vis_material_corner(a3, origin, look, 3u);
+    let c0 = o0.clip.xyw;
+    let c1 = o1.clip.xyw;
+    let c2 = o2.clip.xyw;
+    // The quad's triangles are 0 1 2 and 0 2 3, either side of the diagonal 0 2 (`visbuffer`).
+    let size = vec2<f32>(textureDimensions(horizon_vis_ids));
+    let p = horizon_vis_ndc(in.clip.xy, size);
+    let diagonal = cross(c2, c0);
+    let det = dot(c1, diagonal);
+    let second = dot(vec3(p, 1.0), diagonal) * det < 0.0 || det == 0.0;
+    var oa = o1;
+    var ob = o2;
+    var ca = c1;
+    var cb = c2;
+    if second {
+        oa = o2;
+        ob = o3;
+        ca = c2;
+        cb = o3.clip.xyw;
+    }
+    let b = horizon_vis_bary(horizon_vis_rows(c0, ca, cb), p);
+    var t: HorizonMaterialOut;
+    t.uv = b.x * o0.uv + b.y * oa.uv + b.z * ob.uv;
+    t.tint = b.x * o0.tint + b.y * oa.tint + b.z * ob.tint;
+    t.light = b.x * o0.light + b.y * oa.light + b.z * ob.light;
+    t.lightmap = b.x * o0.lightmap + b.y * oa.lightmap + b.z * ob.lightmap;
+    t.position = b.x * o0.position + b.y * oa.position + b.z * ob.position;
+    t.spherical = b.x * o0.spherical + b.y * oa.spherical + b.z * ob.spherical;
+    t.cylindrical = b.x * o0.cylindrical + b.y * oa.cylindrical + b.z * ob.cylindrical;
+    t.base = t.position;
+    t.layer = o0.layer;
+    t.look = o0.look;
+    t.look_tint = o0.look_tint;
+    t.fade = u32(round((1.0 - horizon_terrain_instance_visibility(origin.w)) * 65535.0));
+    t.displaced = 0.0;
+    t.normal = vec3(0.0);
+    let ndc_z = b.x * (o0.clip.z / o0.clip.w) + b.y * (oa.clip.z / oa.clip.w)
+        + b.z * (ob.clip.z / ob.clip.w);
+    t.clip = vec4(in.clip.xy, ndc_z, 1.0);
+    return horizon_material_solid_sampled(t, false);
+}
+";
+
 /// A solid draw's corner read from the arena page, a vertex's words or its quad's compact record
 /// (terrain.wgsl's `section_corner`), decoded by the engine's own `corner_inputs`: the material's
 /// and the shadow pass's solid entries take the engine's inputs from either layout. And what
@@ -401,6 +712,21 @@ pub struct TerrainShape<'a> {
     pub pbr: Option<&'a [wgpu::Texture; 2]>,
     /// The arenas' quad looks' group (`looks`), while sections carry them (`looks::wanted`).
     pub looks: Option<&'a wgpu::BindGroupLayout>,
+    /// The visibility buffer's pack pages, where solid terrain can shade through it
+    /// (`visbuffer`, `HORIZON_PACK_VISBUFFER`).
+    pub vis: Option<VisShape<'a>>,
+    /// Adreno behind Vulkan: its driver late-z's a cutout `discard`, so a depth pre-pass
+    /// shades every layer anyway and only costs its draws (measured on an X1-85).
+    pub adreno_vulkan: bool,
+}
+
+/// What a pack's visibility-buffer pipelines are built against (`gfx/visbuffer.rs`).
+#[derive(Clone, Copy)]
+pub struct VisShape<'a> {
+    /// The resolve's group 1: the pages' block tables, origins, pages, IDs and look words.
+    pub page_layout: &'a wgpu::BindGroupLayout,
+    /// A page's block-table entries (`Flat::blocks_per_page`), the resolve's chunk stride.
+    pub blocks_per_page: u64,
 }
 
 /// The pack's terrain pipelines: solid (with the cutout test) and translucent, for the
@@ -442,6 +768,8 @@ pub struct MaterialPipelines {
     /// the material shades each pixel once, not once a layer of terrain behind it. Its
     /// pipelines are clones of `depth_solid`/`depth_flat` and `depth_msaa_*` above.
     pub depth: Option<DepthPipelines>,
+    /// The visibility buffer's pipelines (`VIS_ENTRIES`), where built (`HORIZON_PACK_VISBUFFER`).
+    pub vis: Option<VisPipelines>,
 }
 
 /// The depth pre-pass of a material's solid terrain (`MaterialPipelines::depth`): the solid
@@ -453,6 +781,14 @@ pub struct DepthPipelines {
     pub flat: Option<wgpu::RenderPipeline>,
     /// As `MaterialPipelines::msaa`, there where those are.
     pub msaa: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
+}
+
+/// A material's visibility-buffer pipelines (`VIS_ENTRIES`): pass 1's ID entries and pass 2's
+/// resolve, shading the material once per pixel.
+pub struct VisPipelines {
+    pub id_opaque: wgpu::RenderPipeline,
+    pub id_cutout: wgpu::RenderPipeline,
+    pub resolve: wgpu::RenderPipeline,
 }
 
 /// How a terrain pipeline tests and writes depth: the shaded draws without a pre-pass and the
@@ -663,12 +999,24 @@ const LIGHT_SOURCE: &str = ", horizon_material_light_tier(in.look), \
 /// `shaded` (`CheckedStage::shaded_tint`), their light-source fields where `light`
 /// (`CheckedStage::light_source`) and `lit_tint` with its varying where `lit`
 /// (`CheckedStage::lit_tint`).
+#[cfg(test)]
 fn shader_source(
+    source: &str,
+    tags: &[(u32, u32)],
+    materials: &[(u32, u32)],
+    inputs: Inputs,
+    linear: bool,
+) -> String {
+    shader_source_vis(source, tags, materials, inputs, linear, false)
+}
+
+fn shader_source_vis(
     source: &str,
     tags: &[(u32, u32)],
     materials: &[(u32, u32)],
     (vertex, displaced, shaded, light, lit): Inputs,
     linear: bool,
+    vis: bool,
 ) -> String {
     let shaded = |text: &str| {
         let text = horizon_shader_api::stages::shaded_entries(text, shaded);
@@ -680,7 +1028,7 @@ fn shader_source(
     // The LabPBR maps in the frame's group, read by the prelude's `block_normal_map` and its
     // kin, and by a tracing stage's `hit_normal_map`.
     let pbr = horizon_shader_api::stages::PBR_MAPS_TERRAIN;
-    format!(
+    let mut text = format!(
         "{source}\n// Horizon's terrain (terrain.wgsl)\n{}{}{}{}{}{}{}{pbr}{}{}",
         vanilla_terrain(),
         super::native_post::line_helpers(linear),
@@ -699,7 +1047,11 @@ fn shader_source(
         } else {
             String::new()
         }
-    )
+    );
+    if vis {
+        text.push_str(VIS_ENTRIES);
+    }
+    text
 }
 
 /// What a material's terrain shader is built with (`shader_source`): the vertex stage in its
@@ -716,7 +1068,18 @@ fn module(
     inputs: Inputs,
     linear: bool,
 ) -> Result<naga::Module, String> {
-    let text = shader_source(source, tags, materials, inputs, linear);
+    module_vis((source, file), tags, materials, inputs, linear, false)
+}
+
+fn module_vis(
+    (source, file): (&str, &str),
+    tags: &[(u32, u32)],
+    materials: &[(u32, u32)],
+    inputs: Inputs,
+    linear: bool,
+    vis: bool,
+) -> Result<naga::Module, String> {
+    let text = shader_source_vis(source, tags, materials, inputs, linear, vis);
     naga::front::wgsl::parse_str(&text).map_err(|e| format!("{file}: {}", e.emit_to_string(&text)))
 }
 
@@ -824,6 +1187,9 @@ impl NativeMaterial {
         (fog, vertex, writes_surface, coverage): (bool, bool, bool, horizon_shader_api::Coverage),
         linear: bool,
     ) -> Result<MaterialPipelines, String> {
+        // The plain stage's own source (not a traced scene's): only it can take the
+        // visibility buffer, whose resolve shades against the frame group as it stands.
+        let plain = source == stage.source.as_str();
         let source = &(source.to_owned() + super::looks::wgsl(shape.looks.is_some()));
         let module = module(
             (source, &stage.file),
@@ -847,6 +1213,7 @@ impl NativeMaterial {
         constants.push(("horizon_material_fog", f64::from(u8::from(fog))));
         let pack = coverage == horizon_shader_api::Coverage::Pack;
         constants.push(("horizon_material_coverage_pack", f64::from(u8::from(pack))));
+        let linear_flag = linear;
         let [(_, write_light), (_, linear)] =
             super::linear_blend::frame_constants(shape.format, linear);
         constants.push(("horizon_terrain_HDR_WRITE_LIGHT", write_light));
@@ -926,8 +1293,19 @@ impl NativeMaterial {
                     write_mask: writes,
                 }),
             ];
+            // `HORIZON_PACK_VRS=1`: the label's `#vrs2x2` suffix asks wgpu-hal's Vulkan
+            // backend for one shading per 2x2 pixels on the shaded entries (never the depth
+            // pre-pass's, whose coarse writes would break its Equal tests).
+            let label = if std::env::var_os("HORIZON_PACK_VRS").is_some()
+                && !fragment.starts_with("horizon_material_fs_depth")
+                && fragment != "horizon_material_fs_displaced"
+            {
+                format!("{}#vrs2x2", stage.label)
+            } else {
+                stage.label.clone()
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&stage.label),
+                label: Some(&label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
@@ -974,7 +1352,22 @@ impl NativeMaterial {
         // The solid draws' pipeline, single-sampled or 4x MSAA's (`horizon_material_fs_msaa`).
         // Under `coverage = engine`, the solid draws go through a depth pre-pass
         // (`DepthPipelines`) and test equal to it after.
-        let prepass = !pack;
+        // The pre-pass shades each pixel once only where the GPU culls by depth before the
+        // fragment stage: a `discard` in the solid entry forces late-z on Adreno behind
+        // Vulkan, shading every layer anyway, so there it only costs its draws (measured on
+        // an X1-85: the split's discard-free opaque entry already hides what is behind it).
+        // `HORIZON_PACK_PREPASS=1` forces it back on, `=0` forces it off anywhere.
+        let prepass = !pack
+            && match std::env::var("HORIZON_PACK_PREPASS").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => !shape.adreno_vulkan,
+            };
+        if !prepass && !pack && std::env::var("HORIZON_PACK_PREPASS").as_deref() == Ok("0") {
+            log::warn!(
+                "HORIZON_PACK_PREPASS=0: pack solid terrain draws without its depth pre-pass"
+            );
+        }
         let shaded = if prepass { Depth::Equal } else { Depth::Write };
         let solid_with = |fragment: &str, samples: u32, depth: Depth| match &paged {
             Some(paged) => pipeline(
@@ -1109,6 +1502,180 @@ impl NativeMaterial {
         } else {
             None
         };
+        // The visibility buffer's pipelines (`VIS_ENTRIES`), from a second module only where
+        // pass 2 needs nothing pass 1 cannot carry (see `VIS_ENTRIES`): they fail soft, the
+        // pack drawing as usual without them.
+        let vis = if plain
+            && displaced.is_none()
+            && paged.is_some()
+            && !stage.lit_tint()
+            && !stage.shaded_tint()
+            && !stage.light_source()
+            && match std::env::var("HORIZON_PACK_VISBUFFER").as_deref() {
+                Ok("0") => false,
+                Ok("1") => true,
+                _ => shape.adreno_vulkan,
+            }
+            && let Some(vis_shape) = shape.vis
+        {
+            let inputs = (
+                vertex,
+                displaced.is_some(),
+                stage.shaded_tint(),
+                stage.light_source(),
+                stage.lit_tint(),
+            );
+            match module_vis(
+                (source, &stage.file),
+                shape.sprite_tags,
+                shape.sprite_materials,
+                inputs,
+                linear_flag,
+                true,
+            ) {
+                Err(e) => {
+                    log::warn!("{}: no visibility-buffer pipelines ({e})", stage.file);
+                    None
+                }
+                Ok(naga_module) => {
+                    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                    let vis_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(&super::dx12_compiler::module_label(&stage.label)),
+                        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(naga_module)),
+                    });
+                    let paged = paged.as_ref().expect("checked above");
+                    let ids_target = || wgpu::ColorTargetState {
+                        format: super::visbuffer::IDS,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    };
+                    let ids_options = || wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    };
+                    let id_entry = |label: &str, vertex_entry: &str, fragment_entry: &str| {
+                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            label: Some(label),
+                            layout: Some(paged),
+                            vertex: wgpu::VertexState {
+                                module: &vis_module,
+                                entry_point: Some(vertex_entry),
+                                compilation_options: ids_options(),
+                                buffers: &[],
+                            },
+                            primitive: wgpu::PrimitiveState {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                cull_mode: Some(wgpu::Face::Back),
+                                ..Default::default()
+                            },
+                            depth_stencil: Some(wgpu::DepthStencilState {
+                                format: wgpu::TextureFormat::Depth32Float,
+                                depth_write_enabled: Some(true),
+                                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                                stencil: Default::default(),
+                                bias: Default::default(),
+                            }),
+                            multisample: Default::default(),
+                            fragment: Some(wgpu::FragmentState {
+                                module: &vis_module,
+                                entry_point: Some(fragment_entry),
+                                compilation_options: ids_options(),
+                                targets: &[
+                                    Some(ids_target()),
+                                    Some(ids_target()),
+                                    Some(ids_target()),
+                                ],
+                            }),
+                            multiview_mask: None,
+                            cache: None,
+                        })
+                    };
+                    let id_opaque = id_entry(
+                        "Pack visibility IDs opaque",
+                        "horizon_material_vs_vis_opaque",
+                        "horizon_material_fs_vis_id",
+                    );
+                    let id_cutout = id_entry(
+                        "Pack visibility IDs cutout",
+                        "horizon_material_vs_vis_cutout",
+                        "horizon_material_fs_vis_cutout",
+                    );
+                    let resolve_layout =
+                        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("Native pack visibility resolve"),
+                            bind_group_layouts: &[
+                                Some(shape.globals),
+                                Some(vis_shape.page_layout),
+                                None,
+                                Some(frame_group),
+                            ],
+                            ..Default::default()
+                        });
+                    let color_target = wgpu::ColorTargetState {
+                        format: shape.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    };
+                    let surface_target = wgpu::ColorTargetState {
+                        format: SURFACE_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    };
+                    let targets = [Some(color_target), Some(surface_target)];
+                    let mut resolve_constants = constants.clone();
+                    resolve_constants
+                        .push(("VIS_BLOCKS_PER_PAGE", vis_shape.blocks_per_page as f64));
+                    let resolve_options = wgpu::PipelineCompilationOptions {
+                        constants: &resolve_constants,
+                        ..Default::default()
+                    };
+                    let resolve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some(if std::env::var_os("HORIZON_PACK_VRS").is_some() {
+                            "Pack visibility resolve#vrs2x2"
+                        } else {
+                            "Pack visibility resolve"
+                        }),
+                        layout: Some(&resolve_layout),
+                        vertex: wgpu::VertexState {
+                            module: &vis_module,
+                            entry_point: Some("horizon_material_vs_vis_resolve"),
+                            compilation_options: resolve_options.clone(),
+                            buffers: &[],
+                        },
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &vis_module,
+                            entry_point: Some("horizon_material_fs_vis_resolve"),
+                            compilation_options: resolve_options,
+                            targets: if writes_surface {
+                                &targets
+                            } else {
+                                &targets[..1]
+                            },
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+                    let internal = pollster::block_on(internal.pop());
+                    match internal.or(pollster::block_on(validation.pop())) {
+                        Some(e) => {
+                            log::warn!("{}: no visibility-buffer pipelines ({e})", stage.file);
+                            None
+                        }
+                        None => Some(VisPipelines {
+                            id_opaque,
+                            id_cutout,
+                            resolve,
+                        }),
+                    }
+                }
+            }
+        } else {
+            None
+        };
         Ok(MaterialPipelines {
             solid,
             solid_opaque,
@@ -1124,6 +1691,7 @@ impl NativeMaterial {
             depth_msaa_solid,
             depth_msaa_flat,
             depth,
+            vis,
         })
     }
 }
@@ -1201,6 +1769,11 @@ impl super::native_pack::NativePack {
                     flat: d.flat.as_ref(),
                     msaa: d.msaa.as_ref(),
                 }),
+            vis: pipelines.vis.as_ref().map(|v| super::external::VisLayers {
+                id_opaque: &v.id_opaque,
+                id_cutout: &v.id_cutout,
+                resolve: &v.resolve,
+            }),
             surface: m.writes_surface.then_some(&self.frame.surface_view),
             reads_opaque: self.frame.reads_opaque,
             frame,

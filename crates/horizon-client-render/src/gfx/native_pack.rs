@@ -1396,6 +1396,8 @@ file = \"material.wgsl\"
             weather_groups: [empty, empty],
             pbr: None,
             looks: None,
+            vis: None,
+            adreno_vulkan: false,
         }
     }
 
@@ -1905,6 +1907,8 @@ file = \"material.wgsl\"
             weather_groups: [&empty, &empty],
             pbr: None,
             looks: None,
+            vis: None,
+            adreno_vulkan: false,
         };
         let build = |entity: &str| {
             let manifest = "schema = 1\nid = \"t\"\nname = \"T\"\nversion = \"1\"\napi = \"0.2\"\n\

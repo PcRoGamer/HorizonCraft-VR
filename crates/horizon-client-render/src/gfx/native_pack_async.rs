@@ -38,6 +38,9 @@ pub(in crate::gfx) struct OwnedTerrainShape {
     pub weather_groups: [wgpu::BindGroupLayout; 2],
     pub pbr: Option<[wgpu::Texture; 2]>,
     pub looks_layout: Option<wgpu::BindGroupLayout>,
+    pub vis_page_layout: Option<wgpu::BindGroupLayout>,
+    pub vis_blocks_per_page: u64,
+    pub adreno_vulkan: bool,
 }
 
 impl OwnedTerrainShape {
@@ -62,6 +65,13 @@ impl OwnedTerrainShape {
             weather_groups: [&self.weather_groups[0], &self.weather_groups[1]],
             pbr: self.pbr.as_ref(),
             looks,
+            vis: self.vis_page_layout.as_ref().map(|page_layout| {
+                super::native_material::VisShape {
+                    page_layout,
+                    blocks_per_page: self.vis_blocks_per_page,
+                }
+            }),
+            adreno_vulkan: self.adreno_vulkan,
         }
     }
 }

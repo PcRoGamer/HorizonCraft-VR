@@ -381,6 +381,8 @@ pub struct TerrainLayers<'a> {
     /// have one: drawn over the same draws before each solid layer, which then tests depth
     /// equal to it and doesn't write it.
     pub depth: Option<SolidDepth<'a>>,
+    /// The visibility buffer's pipelines, where built: pass 1's IDs and pass 2's resolve.
+    pub vis: Option<VisLayers<'a>>,
     /// The solid layers' second target, which they write beside the world's colour.
     pub surface: Option<&'a wgpu::TextureView>,
     /// The layers read the world before translucent terrain: the renderer stops there for
@@ -396,6 +398,14 @@ pub struct SolidDepth<'a> {
     pub solid: &'a wgpu::RenderPipeline,
     pub flat: Option<&'a wgpu::RenderPipeline>,
     pub msaa: Option<&'a (wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
+}
+
+/// `TerrainLayers::vis`: the visibility buffer's ID entries and resolve.
+#[derive(Clone, Copy)]
+pub struct VisLayers<'a> {
+    pub id_opaque: &'a wgpu::RenderPipeline,
+    pub id_cutout: &'a wgpu::RenderPipeline,
+    pub resolve: &'a wgpu::RenderPipeline,
 }
 
 impl TerrainLayers<'_> {

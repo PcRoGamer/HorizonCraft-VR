@@ -280,7 +280,7 @@ fn bucket(quad: &[TerrainVertex; 4]) -> usize {
 /// preserves model draw order.
 #[cfg(test)]
 fn sort(solid: &mut Vec<TerrainVertex>) -> Sides {
-    sort_tinted(solid, &mut Vec::new(), &mut Vec::new())
+    sort_tinted(solid, &mut Vec::new())
 }
 
 /// `sort`, moving each quad's tint in `tints` (one per quad, or none) with it.

@@ -407,6 +407,9 @@ struct PrivateCapabilities {
     /// [see spec]: https://registry.khronos.org/vulkan/specs/latest/man/html/VkPhysicalDeviceShaderFloat16Int8Features.html#extension-features-shaderInt8
     shader_int8: bool,
 
+    /// A pipeline can shade coarser (`HORIZON_PACK_VRS`, `#vrs2x2` in its label).
+    pipeline_fragment_shading_rate: bool,
+
     /// This is done to panic before undefined behavior, and is imperfect.
     /// Basically, to allow implementations to emulate mv using instancing, if you
     /// want to draw `n` instances to VR, you must draw `2n` instances, but you

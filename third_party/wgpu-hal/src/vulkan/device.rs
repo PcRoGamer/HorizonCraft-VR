@@ -12,7 +12,7 @@ use ash::{ext, vk};
 use hashbrown::hash_map::Entry;
 use parking_lot::{Mutex, RwLock};
 
-use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
+use super::{RawTlasInstance, conv, descriptor::DescriptorCounts};
 use crate::TlasInstance;
 
 impl super::DeviceShared {
@@ -979,6 +979,18 @@ impl super::Device {
             Err(crate::DeviceError::OutOfMemory)
         }
     }
+}
+
+/// The shading rate a pipeline's label asks for, as in `gbuffers_terrain#vrs2x2` (adapted
+/// from Starling, MIT).
+fn pipeline_shading_rate(label: &str) -> Option<vk::Extent2D> {
+    let (_, rate) = label.split_once("#vrs")?;
+    let (width, height) = rate.split_once('x')?;
+    let size = |v: &str| v.parse().ok().filter(|v| matches!(v, 1 | 2 | 4));
+    Some(vk::Extent2D {
+        width: size(width)?,
+        height: size(height)?,
+    })
 }
 
 impl crate::Device for super::Device {
@@ -2146,8 +2158,18 @@ impl crate::Device for super::Device {
 
         let raw_pass = self.shared.make_render_pass(compatible_rp_key)?;
 
+        // A label ending in `#vrs2x2` asks for one shading per two by two pixels.
+        let mut vk_shading_rate = desc
+            .label
+            .and_then(pipeline_shading_rate)
+            .filter(|_| self.shared.private_caps.pipeline_fragment_shading_rate)
+            .map(|size| {
+                vk::PipelineFragmentShadingRateStateCreateInfoKHR::default()
+                    .fragment_size(size)
+                    .combiner_ops([vk::FragmentShadingRateCombinerOpKHR::KEEP; 2])
+            });
         let vk_infos = [{
-            vk::GraphicsPipelineCreateInfo::default()
+            let info = vk::GraphicsPipelineCreateInfo::default()
                 .layout(desc.layout.raw)
                 .stages(&stages)
                 .vertex_input_state(&vk_vertex_input)
@@ -2158,7 +2180,11 @@ impl crate::Device for super::Device {
                 .depth_stencil_state(&vk_depth_stencil)
                 .color_blend_state(&vk_color_blend)
                 .dynamic_state(&vk_dynamic_state)
-                .render_pass(raw_pass)
+                .render_pass(raw_pass);
+            match vk_shading_rate.as_mut() {
+                Some(rate) => info.push_next(rate),
+                None => info,
+            }
         }];
 
         let pipeline_cache = desc
